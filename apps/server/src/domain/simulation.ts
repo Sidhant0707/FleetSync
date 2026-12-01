@@ -15,6 +15,22 @@ import {
 
 export type SimulationStatus = "not_started" | "running" | "completed";
 
+/**
+ * What the engine does when a vehicle reaches an edge that is closed in the
+ * graph at the moment it would enter it.
+ *
+ *   stall  enter it anyway with its infinite weight locked as the duration.
+ *          The vehicle never arrives. This is the original Phase 2/M3
+ *          behaviour and stays the default.
+ *   block  refuse to enter it: the vehicle stays at its current node in the
+ *          "blocked" phase until the edge is reopened (retryBlockedVehicles)
+ *          or its route is repaired. Time keeps advancing while it waits.
+ *
+ * Only entry is gated. An edge that has already been entered is a commitment
+ * and is never re-checked or interrupted, whatever happens to it later.
+ */
+export type ClosedEdgePolicy = "stall" | "block";
+
 export type VehiclePhase =
   | "idle_at_depot"
   | "traveling"
@@ -110,6 +126,9 @@ export interface SimulationEngineOptions {
 
   /** Simulation-time units spent at each stop before the order is served. */
   readonly serviceTimePerStop?: number;
+
+  /** See ClosedEdgePolicy. Defaults to "stall". */
+  readonly closedEdgePolicy?: ClosedEdgePolicy;
 }
 
 interface VehicleRuntime {
@@ -148,6 +167,7 @@ export class SimulationEngine {
   readonly #graph: RoadGraph;
   readonly #depotNodeId: string;
   readonly #serviceTimePerStop: number;
+  readonly #closedEdgePolicy: ClosedEdgePolicy;
   readonly #clock: SimulationClock;
   readonly #log = new SimulationEventLog();
   readonly #runtimes: readonly VehicleRuntime[];
@@ -163,6 +183,15 @@ export class SimulationEngine {
         `Invalid service time per stop: ${String(serviceTimePerStop)}; expected a non-negative finite number`,
       );
     }
+
+    const closedEdgePolicy = options.closedEdgePolicy ?? "stall";
+    if (closedEdgePolicy !== "stall" && closedEdgePolicy !== "block") {
+      throw new Error(
+        `Invalid closed-edge policy: ${String(closedEdgePolicy)}; expected "stall" or "block"`,
+      );
+    }
+
+    this.#closedEdgePolicy = closedEdgePolicy;
 
     // SimulationClock validates the multiplier and owns its error message.
     this.#clock = new SimulationClock({
@@ -352,6 +381,12 @@ export class SimulationEngine {
 
       const nextTransition = this.#timeToNextTransition();
       if (!Number.isFinite(nextTransition)) {
+        // Nothing will ever happen on its own. A blocked vehicle waits for an
+        // outside change (a reopening), so time must still reach the caller's
+        // target. Otherwise the engine has stalled and the clock stops.
+        if (this.#hasBlockedVehicle()) {
+          this.#clock.advance(remaining);
+        }
         break;
       }
 
@@ -384,9 +419,11 @@ export class SimulationEngine {
    * the target when the simulation completes (`simTime` stays at the
    * makespan) or stalls (the next transition never arrives, for example a
    * vehicle that entered an edge with an infinite duration); callers detect
-   * both by comparing `simTime` with the target. A target equal to the current
-   * time emits nothing. A target before the current time is invalid, even
-   * after completion, because the request is absolute.
+   * both by comparing `simTime` with the target. With closedEdgePolicy
+   * "block" a blocked vehicle is not a stall: the clock still reaches the
+   * target. A target equal to the current time emits nothing. A target
+   * before the current time is invalid, even after completion, because the
+   * request is absolute.
    */
   advanceTo(targetTime: number): readonly SimulationEvent[] {
     if (this.#status === "not_started") {
@@ -416,6 +453,10 @@ export class SimulationEngine {
 
       const nextTransition = this.#timeToNextTransition();
       if (!Number.isFinite(nextTransition)) {
+        // See advanceBy: waiting blocked vehicles let time reach the target.
+        if (this.#hasBlockedVehicle()) {
+          this.#clock.advanceTo(targetTime);
+        }
         break;
       }
 
@@ -440,6 +481,58 @@ export class SimulationEngine {
         break;
       }
     }
+
+    return this.#log.since(from);
+  }
+
+  get closedEdgePolicy(): ClosedEdgePolicy {
+    return this.#closedEdgePolicy;
+  }
+
+  /**
+   * Re-attempts edge entry for every blocked vehicle at the current instant,
+   * in ascending vehicleId order, and returns the events emitted.
+   *
+   * A vehicle whose refused edge is open again emits `vehicle.unblocked` and
+   * enters it (`vehicle.edge_entered`), locking its current weight. A vehicle
+   * whose edge is still closed stays blocked and emits nothing. Simulation
+   * time does not move. Calling this with no blocked vehicle is a no-op.
+   */
+  retryBlockedVehicles(): readonly SimulationEvent[] {
+    if (this.#status === "not_started") {
+      throw new Error(
+        "Cannot retry blocked vehicles before the simulation has started",
+      );
+    }
+
+    const from = this.#log.size;
+
+    for (const runtime of this.#runtimes) {
+      if (runtime.phase !== "blocked") {
+        continue;
+      }
+
+      const leg = this.#requireLeg(runtime);
+      const edgeId = this.#requireEdgeId(runtime, leg);
+      if (this.#graph.getEdge(edgeId).status === "closed") {
+        continue;
+      }
+
+      this.#emit({
+        simTime: this.#clock.simTime,
+        type: "vehicle.unblocked",
+        vehicleId: runtime.vehicleId,
+        routeId: runtime.expanded.routeId,
+        legIndex: runtime.legIndex,
+        edgeIndexInLeg: runtime.edgeIndexInLeg,
+        edgeId,
+        nodeId: runtime.currentNodeId ?? leg.fromNodeId,
+      });
+
+      this.#enterEdge(runtime, leg);
+    }
+
+    this.#settle();
 
     return this.#log.since(from);
   }
@@ -724,15 +817,19 @@ export class SimulationEngine {
     this.#enterEdge(runtime, leg);
   }
 
+  /**
+   * The only place a vehicle starts traversing an edge, so the closed-edge
+   * gate lives here and nowhere else: an edge already entered is never
+   * re-checked.
+   */
   #enterEdge(runtime: VehicleRuntime, leg: RouteLeg): void {
-    const edgeId = leg.edgeIds[runtime.edgeIndexInLeg];
-    if (edgeId === undefined) {
-      throw new Error(
-        `Vehicle ${runtime.vehicleId} has no edge at index ${runtime.edgeIndexInLeg} of leg ${leg.legIndex}`,
-      );
-    }
-
+    const edgeId = this.#requireEdgeId(runtime, leg);
     const edge = this.#graph.getEdge(edgeId);
+
+    if (this.#closedEdgePolicy === "block" && edge.status === "closed") {
+      this.#blockAt(runtime, leg, edgeId);
+      return;
+    }
 
     runtime.phase = "traveling";
     runtime.currentEdgeId = edgeId;
@@ -749,6 +846,33 @@ export class SimulationEngine {
       fromNodeId: edge.fromNodeId,
       toNodeId: edge.toNodeId,
       edgeDuration: edge.currentWeight,
+    });
+  }
+
+  /**
+   * Holds the vehicle at its current node in front of a closed edge. The
+   * refused edge is not entered, so nothing about it is committed: legIndex
+   * and edgeIndexInLeg point at it and it stays modifiable.
+   */
+  #blockAt(runtime: VehicleRuntime, leg: RouteLeg, edgeId: string): void {
+    const nodeId =
+      runtime.currentNodeId ?? this.#graph.getEdge(edgeId).fromNodeId;
+
+    runtime.phase = "blocked";
+    runtime.currentNodeId = nodeId;
+    runtime.currentEdgeId = null;
+    runtime.edgeDuration = null;
+    runtime.edgeElapsed = 0;
+
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "vehicle.blocked",
+      vehicleId: runtime.vehicleId,
+      routeId: runtime.expanded.routeId,
+      legIndex: leg.legIndex,
+      edgeIndexInLeg: runtime.edgeIndexInLeg,
+      edgeId,
+      nodeId,
     });
   }
 
@@ -812,6 +936,21 @@ export class SimulationEngine {
     }
 
     return leg;
+  }
+
+  #requireEdgeId(runtime: VehicleRuntime, leg: RouteLeg): string {
+    const edgeId = leg.edgeIds[runtime.edgeIndexInLeg];
+    if (edgeId === undefined) {
+      throw new Error(
+        `Vehicle ${runtime.vehicleId} has no edge at index ${runtime.edgeIndexInLeg} of leg ${leg.legIndex}`,
+      );
+    }
+
+    return edgeId;
+  }
+
+  #hasBlockedVehicle(): boolean {
+    return this.#runtimes.some((runtime) => runtime.phase === "blocked");
   }
 
   #emit(event: SimulationEventInput): void {

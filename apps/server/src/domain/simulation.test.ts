@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveRouteCommitment } from "./affectedEntities.js";
 import { RoadGraph } from "./RoadGraph.js";
 import { expandRoute } from "./routeExpansion.js";
 import { SimulationEngine } from "./simulation.js";
@@ -969,5 +970,443 @@ describe("SimulationEngine.advanceTo", () => {
     // Repeating the request is stable and does not throw.
     expect(engine.advanceTo(10)).toEqual([]);
     expect(engine.getState().simTime).toBe(5);
+  });
+});
+
+describe("SimulationEngine closedEdgePolicy", () => {
+  function blockSetup(
+    overrides: Partial<SimulationEngineOptions> = {},
+  ): SimulationEngineOptions {
+    return twoStopSetup({ closedEdgePolicy: "block", ...overrides });
+  }
+
+  /** Every vehicle's state must still be a valid commitment for its route. */
+  function expectConsistent(engine: SimulationEngine): void {
+    const snapshot = engine.getRouteProgressSnapshot();
+    snapshot.routes.forEach((route, index) => {
+      const state = snapshot.vehicleStates[index];
+      if (state === undefined) {
+        throw new Error("missing vehicle state");
+      }
+      const result = resolveRouteCommitment(route, state);
+      if (!result.ok) {
+        throw new Error(result.detail);
+      }
+    });
+  }
+
+  function enteredEdges(engine: SimulationEngine): readonly string[] {
+    return engine
+      .getEvents()
+      .flatMap((event) =>
+        event.type === "vehicle.edge_entered" ? [event.edgeId] : [],
+      );
+  }
+
+  /** D-A, A-B, B-D with B-D closed after construction, blocked at B at t=7. */
+  function blockedAtB(): {
+    engine: SimulationEngine;
+    graph: RoadGraph;
+    options: SimulationEngineOptions;
+  } {
+    const options = blockSetup();
+    const engine = new SimulationEngine(options);
+    engine.start();
+    options.graph.closeEdge("B-D");
+    engine.advanceTo(7);
+    return { engine, graph: options.graph, options };
+  }
+
+  describe("policy option", () => {
+    it("defaults to stall and accepts block", () => {
+      expect(new SimulationEngine(twoStopSetup()).closedEdgePolicy).toBe(
+        "stall",
+      );
+      expect(new SimulationEngine(blockSetup()).closedEdgePolicy).toBe(
+        "block",
+      );
+    });
+
+    it("rejects an unknown policy", () => {
+      expect(
+        () =>
+          new SimulationEngine(
+            twoStopSetup({
+              closedEdgePolicy: "skip" as unknown as "block",
+            }),
+          ),
+      ).toThrow(/Invalid closed-edge policy/);
+    });
+  });
+
+  describe("block mode gate", () => {
+    it("refuses a closed edge at a leg start and holds the vehicle at the node", () => {
+      const { engine } = blockedAtB();
+
+      const types = engine
+        .getEvents()
+        .filter((event) => event.simTime === 7)
+        .map((event) => event.type);
+      expect(types).toEqual([
+        "vehicle.edge_completed",
+        "order.served",
+        "vehicle.departed",
+        "vehicle.blocked",
+      ]);
+
+      const blocked = engine.getEvents().at(-1);
+      expect(blocked).toMatchObject({
+        type: "vehicle.blocked",
+        simTime: 7,
+        vehicleId: "v1",
+        routeId: "route-v1",
+        legIndex: 2,
+        edgeIndexInLeg: 0,
+        edgeId: "B-D",
+        nodeId: "B",
+      });
+
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "blocked",
+        currentNodeId: "B",
+        currentEdgeId: null,
+        edgeDuration: null,
+        edgeElapsed: 0,
+        legIndex: 2,
+        edgeIndexInLeg: 0,
+        completedEdgeIds: ["D-A", "A-B"],
+        completedLegIndexes: [0, 1],
+        servedOrderIds: ["A", "B"],
+        completedAtSimTime: null,
+      });
+
+      // Never entered: no edge_entered for B-D at all.
+      expect(enteredEdges(engine)).toEqual(["D-A", "A-B"]);
+      expectConsistent(engine);
+    });
+
+    it("is resolved by M2 as nothing in flight, the refused edge modifiable", () => {
+      const { engine } = blockedAtB();
+      const snapshot = engine.getRouteProgressSnapshot();
+      const route = snapshot.routes[0];
+      const state = snapshot.vehicleStates[0];
+      if (route === undefined || state === undefined) {
+        throw new Error("missing snapshot entry");
+      }
+
+      expect(resolveRouteCommitment(route, state)).toEqual({
+        ok: true,
+        commitment: {
+          routeId: "route-v1",
+          vehicleId: "v1",
+          routeVersion: 1,
+          phase: "blocked",
+          inFlight: null,
+          modifiableFrom: { legIndex: 2, edgeIndexInLeg: 0 },
+        },
+      });
+    });
+
+    it("refuses the very first edge at start and holds the vehicle at the depot", () => {
+      const options = blockSetup();
+      const engine = new SimulationEngine(options);
+      options.graph.closeEdge("D-A");
+
+      expect(summarize(engine.start())).toEqual([
+        [0, 0, "simulation.started"],
+        [1, 0, "vehicle.departed"],
+        [2, 0, "vehicle.blocked"],
+      ]);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "blocked",
+        currentNodeId: "D",
+        legIndex: 0,
+        edgeIndexInLeg: 0,
+        departedAtSimTime: 0,
+        completedEdgeIds: [],
+      });
+      expectConsistent(engine);
+    });
+
+    it("refuses a closed edge in the middle of a multi-edge leg", () => {
+      // Serving B only, D-B removed: leg 0 is D-A, A-B; leg 1 is B-A, A-D.
+      const graph = new RoadGraph();
+      ["D", "A", "B"].forEach((id) => addNode(graph, id));
+      addEdge(graph, "D", "A", 5);
+      addEdge(graph, "A", "D", 5);
+      addEdge(graph, "A", "B", 2);
+      addEdge(graph, "B", "A", 2);
+
+      const engine = new SimulationEngine({
+        graph,
+        depot: createDepot(),
+        routes: [createRoute("v1", "B")],
+        orders: [createOrder("B", "B")],
+        vehicles: [createVehicle("v1")],
+        closedEdgePolicy: "block",
+      });
+      engine.start();
+      graph.closeEdge("A-B");
+
+      expect(engine.advanceTo(5).map((event) => event.type)).toEqual([
+        "vehicle.edge_completed",
+        "vehicle.blocked",
+      ]);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "blocked",
+        currentNodeId: "A",
+        legIndex: 0,
+        edgeIndexInLeg: 1,
+        completedEdgeIds: ["D-A"],
+        completedLegIndexes: [],
+        servedOrderIds: [],
+      });
+      expectConsistent(engine);
+
+      // Reopen and resume mid-leg.
+      graph.reopenEdge("A-B");
+      engine.retryBlockedVehicles();
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 14,
+      });
+      expect(engine.getState().vehicles[0]?.completedEdgeIds).toEqual([
+        "D-A",
+        "A-B",
+        "B-A",
+        "A-D",
+      ]);
+    });
+
+    it("never re-checks or interrupts an edge that was already entered", () => {
+      const options = blockSetup();
+      const engine = new SimulationEngine(options);
+      engine.start();
+      engine.advanceTo(5); // A served, A-B entered at t=5
+
+      options.graph.closeEdge("A-B");
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "A-B",
+        edgeDuration: 2,
+      });
+
+      engine.advanceTo(6);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "A-B",
+        edgeDuration: 2,
+        edgeElapsed: 1,
+      });
+
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 12,
+      });
+      expect(
+        engine.getEvents().some((event) => event.type === "vehicle.blocked"),
+      ).toBe(false);
+    });
+
+    it("leaves a retimed edge's locked duration untouched while in flight", () => {
+      const options = blockSetup();
+      const engine = new SimulationEngine(options);
+      engine.start();
+      engine.advanceTo(5);
+
+      options.graph.setTravelTimeMultiplier("A-B", 10);
+      engine.advanceTo(100);
+
+      expect(engine.getState().simTime).toBe(12);
+    });
+
+    it("lets the stall policy behave exactly as before", () => {
+      const options = twoStopSetup();
+      const engine = new SimulationEngine(options);
+      engine.start();
+      options.graph.closeEdge("B-D");
+
+      engine.advanceTo(30);
+
+      expect(engine.getState().simTime).toBe(7);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "B-D",
+        edgeDuration: Number.POSITIVE_INFINITY,
+      });
+      expect(
+        engine.getEvents().some((event) => event.type === "vehicle.blocked"),
+      ).toBe(false);
+    });
+  });
+
+  describe("time while blocked", () => {
+    it("advances to the target and never completes the simulation", () => {
+      const { engine } = blockedAtB();
+
+      expect(engine.advanceTo(20)).toEqual([]);
+      expect(engine.getState()).toMatchObject({
+        status: "running",
+        simTime: 20,
+        completedAtSimTime: null,
+      });
+
+      expect(engine.advanceBy(5)).toEqual([]);
+      expect(engine.getState().simTime).toBe(25);
+      expect(engine.getState().vehicles[0]?.phase).toBe("blocked");
+      expect(
+        engine.getEvents().some((event) => event.type === "simulation.completed"),
+      ).toBe(false);
+      expectConsistent(engine);
+    });
+
+    it("keeps other vehicles running and still reaches the target", () => {
+      const options = blockSetup({
+        routes: [createRoute("v1", "A", "B"), createRoute("v2", "C")],
+        orders: [
+          createOrder("A", "A"),
+          createOrder("B", "B"),
+          createOrder("C", "A"),
+        ],
+        vehicles: [createVehicle("v1"), createVehicle("v2")],
+      });
+      const engine = new SimulationEngine(options);
+      engine.start();
+      options.graph.closeEdge("B-D");
+
+      engine.advanceTo(30);
+
+      const [v1, v2] = engine.getState().vehicles;
+      expect(v1).toMatchObject({ phase: "blocked", currentNodeId: "B" });
+      expect(v2).toMatchObject({ phase: "completed", completedAtSimTime: 10 });
+      expect(engine.getState()).toMatchObject({
+        status: "running",
+        simTime: 30,
+      });
+      expectConsistent(engine);
+    });
+  });
+
+  describe("retryBlockedVehicles", () => {
+    it("resumes the original route once the edge is reopened", () => {
+      const { engine, graph } = blockedAtB();
+      engine.advanceTo(20);
+      graph.reopenEdge("B-D");
+
+      const events = engine.retryBlockedVehicles();
+
+      expect(summarize(events).map(([, time, type]) => [time, type])).toEqual([
+        [20, "vehicle.unblocked"],
+        [20, "vehicle.edge_entered"],
+      ]);
+      expect(events[0]).toMatchObject({
+        vehicleId: "v1",
+        legIndex: 2,
+        edgeIndexInLeg: 0,
+        edgeId: "B-D",
+        nodeId: "B",
+      });
+      expect(events[1]).toMatchObject({ edgeId: "B-D", edgeDuration: 5 });
+      expect(engine.getState().simTime).toBe(20);
+      expectConsistent(engine);
+
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 25,
+        completedAtSimTime: 25,
+      });
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        completedEdgeIds: ["D-A", "A-B", "B-D"],
+        servedOrderIds: ["A", "B"],
+      });
+      expectConsistent(engine);
+    });
+
+    it("locks the weight current at re-entry", () => {
+      const { engine, graph } = blockedAtB();
+      graph.reopenEdge("B-D");
+      graph.setTravelTimeMultiplier("B-D", 2);
+
+      const events = engine.retryBlockedVehicles();
+
+      expect(events[1]).toMatchObject({ edgeId: "B-D", edgeDuration: 10 });
+      engine.advanceTo(100);
+      expect(engine.getState().simTime).toBe(17);
+    });
+
+    it("is a no-op while the edge is still closed", () => {
+      const { engine } = blockedAtB();
+      const before = engine.getState();
+      const eventCount = engine.getEvents().length;
+
+      expect(engine.retryBlockedVehicles()).toEqual([]);
+      expect(engine.getState()).toEqual(before);
+      expect(engine.getEvents()).toHaveLength(eventCount);
+    });
+
+    it("is a no-op without blocked vehicles and rejects an unstarted engine", () => {
+      const engine = new SimulationEngine(blockSetup());
+      expect(() => engine.retryBlockedVehicles()).toThrow(
+        /before the simulation has started/,
+      );
+
+      engine.start();
+      const before = engine.getState();
+      expect(engine.retryBlockedVehicles()).toEqual([]);
+      expect(engine.getState()).toEqual(before);
+    });
+
+    it("retries in ascending vehicleId order and only those whose edge is open", () => {
+      // v1 serves A then B (blocked on B-D); v2 serves C at A (blocked on A-D).
+      const options = blockSetup({
+        routes: [createRoute("v2", "C"), createRoute("v1", "A", "B")],
+        orders: [
+          createOrder("A", "A"),
+          createOrder("B", "B"),
+          createOrder("C", "A"),
+        ],
+        vehicles: [createVehicle("v1"), createVehicle("v2")],
+      });
+      const engine = new SimulationEngine(options);
+      engine.start();
+      options.graph.closeEdge("B-D");
+      options.graph.closeEdge("A-D");
+      engine.advanceTo(10);
+
+      expect(engine.getState().vehicles.map((v) => v.phase)).toEqual([
+        "blocked",
+        "blocked",
+      ]);
+
+      options.graph.reopenEdge("A-D");
+      options.graph.reopenEdge("B-D");
+      const events = engine.retryBlockedVehicles();
+      expect(
+        events
+          .filter((event) => event.type === "vehicle.unblocked")
+          .map((event) => ("vehicleId" in event ? event.vehicleId : "")),
+      ).toEqual(["v1", "v2"]);
+
+      engine.advanceTo(100);
+      expect(engine.getState().status).toBe("completed");
+    });
+  });
+
+  describe("determinism", () => {
+    it("produces identical events and state for identical runs", () => {
+      function run(): unknown {
+        const { engine, graph } = blockedAtB();
+        engine.advanceTo(12);
+        graph.reopenEdge("B-D");
+        engine.retryBlockedVehicles();
+        engine.advanceTo(100);
+        return { events: engine.getEvents(), state: engine.getState() };
+      }
+
+      expect(run()).toEqual(run());
+    });
   });
 });

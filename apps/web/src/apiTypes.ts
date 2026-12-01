@@ -64,6 +64,7 @@ export type VehiclePhase =
   | "idle_at_depot"
   | "traveling"
   | "servicing"
+  | "blocked"
   | "completed";
 
 export type SimulationStatus = "not_started" | "running" | "completed";

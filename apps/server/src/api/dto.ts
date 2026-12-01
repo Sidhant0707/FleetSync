@@ -305,6 +305,15 @@ export function toEventDto(
         vehicleId: event.vehicleId,
         nodeId: event.depotNodeId,
       };
+
+    case "vehicle.blocked":
+    case "vehicle.unblocked":
+      return {
+        ...base,
+        vehicleId: event.vehicleId,
+        edgeId: event.edgeId,
+        nodeId: event.nodeId,
+      };
   }
 }
 
