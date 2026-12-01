@@ -1,39 +1,48 @@
+%% FleetSync IEEE conference paper, based on bare_conf.tex V1.4b (IEEEtran.cls 1.8b+)
 \documentclass[conference]{IEEEtran}
-\IEEEoverridecommandlockouts
 \usepackage{cite}
-\usepackage{amsmath,amssymb}
-\usepackage{graphicx}
+\ifCLASSINFOpdf
+  \usepackage[pdftex]{graphicx}
+  \DeclareGraphicsExtensions{.pdf,.jpeg,.png}
+\else
+  \usepackage[dvips]{graphicx}
+\fi
+\usepackage{amsmath}
+\interdisplaylinepenalty=2500
+\usepackage{array}
 \usepackage{booktabs}
 \usepackage{multirow}
-\usepackage{array}
-\usepackage[hidelinks]{hyperref}
+
+% correct bad hyphenation here
+\hyphenation{op-tical net-works semi-conduc-tor re-optim-ization Fleet-Sync}
 
 \begin{document}
 
 \title{An Event-Driven Framework for Dynamic Vehicle Routing and Dispatch Using Localized Route Repair and Warm-Started Reoptimization}
 
-\author{
-\IEEEauthorblockN{Sidhant Kumar}
-\IEEEauthorblockA{\textit{Department of Computer Science and Engineering}\\
-\textit{G. L. Bajaj Institute of Technology and Management}\\
+\author{\IEEEauthorblockN{Sidhant Kumar}
+\IEEEauthorblockA{Department of Computer Science\\and Engineering\\
+G. L. Bajaj Institute of Technology\\and Management\\
 Greater Noida, India\\
-sidhantkumar0707@gmail.com}
+Email: sidhantkumar0707@gmail.com}
 \and
 \IEEEauthorblockN{Saty Prakash}
-\IEEEauthorblockA{\textit{Department of Computer Science and Engineering}\\
-\textit{G. L. Bajaj Institute of Technology and Management}\\
-Greater Noida, India}
-}
+\IEEEauthorblockA{Department of Computer Science\\and Engineering\\
+G. L. Bajaj Institute of Technology\\and Management\\
+Greater Noida, India\\
+Email: [to be added]}}
 
 \maketitle
 
 \begin{abstract}
-When a road closes or a travel time changes during execution, a dispatch system must revise routes that vehicles are already driving. Rebuilding the whole plan is simple but slow and disruptive; repairing only what the event affects is fast but may fail. This paper presents FleetSync, an event-driven framework for the single-depot capacitated vehicle routing problem that combines operational-event validation, identification of affected routes against an explicit commitment boundary, localized path repair with a fixed stop sequence, and a warm-started, bounded 2-opt/Or-opt fallback that re-sequences the remaining stops only for vehicles whose localized repair fails. Completed work and the edge a vehicle is traversing are never altered, and every plan change is guarded against stale snapshots and checked against fleet-wide invariants. We evaluate the framework on 1440 deterministic simulation runs over seeded synthetic directed road networks with three problem sizes (15--90 orders), six disruption scenarios and four strategies, using more than ten separately reported metrics. FleetSync delivered exactly as many orders as a cold re-optimization reference in every configuration, while reducing median event-handling latency by 4.5--36$\times$, the modified-route rate by up to 35 percentage points and route sequence disruption to at most 0.37\%, at a travel-time increase of 0.7--3.7\% relative to the reference. No run violated a feasibility invariant or a committed-progress constraint.
+When a road closes or a travel time changes during execution, a dispatch system must revise routes that vehicles are already driving. Rebuilding the whole plan is simple but slow and disruptive; repairing only what the event affects is fast but may fail. This paper presents FleetSync, an event-driven framework for the single-depot capacitated vehicle routing problem that combines operational-event validation, identification of affected routes against an explicit commitment boundary, localized path repair with a fixed stop sequence, and a warm-started, bounded 2-opt/Or-opt fallback that re-sequences the remaining stops only for vehicles whose localized repair fails. Completed work and the edge a vehicle is traversing are never altered, and every plan change is guarded against stale snapshots and checked against fleet-wide invariants. We evaluate the framework on 1440 deterministic simulation runs over seeded synthetic directed road networks with three problem sizes (15 to 90 orders), six disruption scenarios and four strategies, using more than ten separately reported metrics. FleetSync delivered exactly as many orders as a cold re-optimization reference in every configuration, while reducing median event-handling latency by a factor of 4.5 to 36, the modified-route rate by up to 35 percentage points and route sequence disruption to at most 0.37 percent, at a travel-time increase of 0.7 to 3.7 percent relative to the reference. No run violated a feasibility invariant or a committed-progress constraint.
 \end{abstract}
 
 \begin{IEEEkeywords}
 dynamic vehicle routing, route repair, reoptimization, disruption management, route stability, discrete-event simulation
 \end{IEEEkeywords}
+
+\IEEEpeerreviewmaketitle
 
 \section{Introduction}
 Static vehicle routing assumes that demands and travel conditions are known before vehicles leave the depot. In operational logistics this assumption rarely holds: roads close, congestion changes travel times and requests arrive during execution, giving rise to dynamic vehicle routing problems (DVRPs) \cite{pillac2013,psaraftis2016,ojeda2021}. A dispatcher that reacts to such an event faces two coupled questions. Which parts of the plan are actually affected, given that vehicles are already in motion? And how much of the plan should be changed in response?
@@ -228,7 +237,10 @@ The following are outside the present implementation and evaluation and are left
 \item \emph{Deployment}: connecting the event pipeline to the API and live dashboard.
 \end{itemize}
 
-\begin{thebibliography}{00}
+\section*{Acknowledgment}
+The authors thank the Department of Computer Science and Engineering, G. L. Bajaj Institute of Technology and Management, for supporting this major project.
+
+\begin{thebibliography}{13}
 \bibitem{pillac2013} V. Pillac, M. Gendreau, C. Gu\'eret, and A. L. Medaglia, ``A review of dynamic vehicle routing problems,'' \textit{Eur. J. Oper. Res.}, vol.~225, no.~1, pp.~1--11, 2013, doi: 10.1016/j.ejor.2012.08.015.
 \bibitem{psaraftis2016} H. N. Psaraftis, M. Wen, and C. A. Kontovas, ``Dynamic vehicle routing problems: Three decades and counting,'' \textit{Networks}, vol.~67, no.~1, pp.~3--31, 2016, doi: 10.1002/net.21628.
 \bibitem{ojeda2021} B. H. Ojeda Rios, E. C. Xavier, F. K. Miyazawa, P. Amorim, E. Curcio, and M. J. Santos, ``Recent dynamic vehicle routing problems: A survey,'' \textit{Comput. Ind. Eng.}, vol.~160, Art.~no.~107604, 2021, doi: 10.1016/j.cie.2021.107604.
