@@ -1,5 +1,9 @@
 import type { RoadGraph } from "./RoadGraph.js";
 import type { Depot, Order, Route, Vehicle } from "./types.js";
+import {
+  resolveRouteCommitment,
+  type RouteEdgePosition,
+} from "./affectedEntities.js";
 import { checkPlanFeasibility } from "./planFeasibility.js";
 import { SimulationClock } from "./simulationClock.js";
 import {
@@ -131,9 +135,46 @@ export interface SimulationEngineOptions {
   readonly closedEdgePolicy?: ClosedEdgePolicy;
 }
 
+/**
+ * A request to swap one vehicle's committed route for a repaired one. The
+ * `expected*` fields are what the caller planned against; the engine refuses
+ * the swap unless they still describe the engine exactly.
+ */
+export interface RouteReplacementRequest {
+  readonly vehicleId: string;
+  readonly expectedSimTime: number;
+  /** The engine's own route object from the snapshot (compared by identity). */
+  readonly expectedRoute: ExpandedRoute;
+  readonly expectedVehicleState: VehicleSimulationState;
+  readonly newRoute: ExpandedRoute;
+}
+
+export type RouteReplacementFailureReason =
+  | "NOT_RUNNING"
+  | "UNKNOWN_VEHICLE"
+  | "STALE_SIM_TIME"
+  | "STALE_ROUTE"
+  | "PROGRESS_MISMATCH"
+  | "VEHICLE_COMPLETED"
+  | "INVALID_ROUTE";
+
+export type RouteReplacementResult =
+  | {
+      readonly ok: true;
+      /** The engine's own frozen copy, now committed. */
+      readonly route: ExpandedRoute;
+      /** Events emitted while resuming a blocked vehicle; otherwise empty. */
+      readonly events: readonly SimulationEvent[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: RouteReplacementFailureReason;
+      readonly detail: string;
+    };
+
 interface VehicleRuntime {
   readonly vehicleId: string;
-  readonly expanded: ExpandedRoute;
+  expanded: ExpandedRoute;
   phase: VehiclePhase;
   currentNodeId: string | null;
   currentEdgeId: string | null;
@@ -171,7 +212,7 @@ export class SimulationEngine {
   readonly #clock: SimulationClock;
   readonly #log = new SimulationEventLog();
   readonly #runtimes: readonly VehicleRuntime[];
-  readonly #maxSteps: number;
+  #maxSteps: number;
   readonly #deliveries: OrderDeliveryRecord[] = [];
   #status: SimulationStatus = "not_started";
   #completedAtSimTime: number | null = null;
@@ -308,6 +349,124 @@ export class SimulationEngine {
 
     this.#runtimes = Object.freeze(runtimes);
     this.#maxSteps = transitionBudget * 4 + 64;
+  }
+
+  /**
+   * Replaces one vehicle's committed route with a repaired one, atomically.
+   * Nothing changes unless every check passes, and a failure is returned as a
+   * structured result, never thrown.
+   *
+   * Staleness: the engine must be running at exactly `expectedSimTime`, still
+   * hold `expectedRoute` (same object), and the vehicle's current state must
+   * equal `expectedVehicleState` field by field, histories included.
+   *
+   * Structure (checked here independently of any planner):
+   *   - same route, vehicle and depot; version is exactly the old one + 1;
+   *   - same legs with the same kind, endpoints and arrival orders, so the
+   *     stop sequence is unchanged;
+   *   - the preserved prefix (every edge before the vehicle's first modifiable
+   *     position, which includes completed edges and the in-flight edge) is
+   *     identical. It is NOT checked against the current graph: an edge the
+   *     vehicle already traversed or is traversing may be closed now;
+   *   - every edge after the prefix exists, is open, and each leg forms a
+   *     contiguous path from its start (the prefix's last node) to its end;
+   *   - the path actually changes.
+   *
+   * On success the engine stores a deep-frozen copy. The vehicle is not moved
+   * and its in-flight edge, locked duration and elapsed time are untouched. A
+   * blocked vehicle resumes at once along the new route.
+   */
+  replaceCommittedRoute(
+    request: RouteReplacementRequest,
+  ): RouteReplacementResult {
+    if (this.#status !== "running") {
+      return replacementFailure(
+        "NOT_RUNNING",
+        `Routes can only be replaced while the simulation is running (status: ${this.#status})`,
+      );
+    }
+
+    const runtime = this.#runtimes.find(
+      (candidate) => candidate.vehicleId === request.vehicleId,
+    );
+    if (runtime === undefined) {
+      return replacementFailure(
+        "UNKNOWN_VEHICLE",
+        `No vehicle ${request.vehicleId} in this simulation`,
+      );
+    }
+
+    if (this.#clock.simTime !== request.expectedSimTime) {
+      return replacementFailure(
+        "STALE_SIM_TIME",
+        `Planned at simTime ${String(request.expectedSimTime)} but the engine is at ${String(this.#clock.simTime)}`,
+      );
+    }
+
+    if (runtime.expanded !== request.expectedRoute) {
+      return replacementFailure(
+        "STALE_ROUTE",
+        `Vehicle ${runtime.vehicleId} no longer holds the expected route object (committed version ${String(runtime.expanded.version)}, expected version ${String(request.expectedRoute.version)})`,
+      );
+    }
+
+    const current = this.#snapshotVehicle(runtime);
+    const mismatch = firstStateMismatch(current, request.expectedVehicleState);
+    if (mismatch !== null) {
+      return replacementFailure(
+        "PROGRESS_MISMATCH",
+        `Vehicle ${runtime.vehicleId} progress differs from the expected state in field ${mismatch}`,
+      );
+    }
+
+    if (runtime.phase === "completed") {
+      return replacementFailure(
+        "VEHICLE_COMPLETED",
+        `Vehicle ${runtime.vehicleId} has completed its route`,
+      );
+    }
+
+    const commitment = resolveRouteCommitment(runtime.expanded, current);
+    if (!commitment.ok) {
+      // The engine's own state always resolves; this guards an internal bug.
+      throw new Error(
+        `Engine state of vehicle ${runtime.vehicleId} does not resolve: ${commitment.detail}`,
+      );
+    }
+
+    const boundary = commitment.commitment.modifiableFrom;
+    if (boundary === null) {
+      return replacementFailure(
+        "INVALID_ROUTE",
+        `Vehicle ${runtime.vehicleId} has no modifiable edge left`,
+      );
+    }
+
+    const problem = checkReplacementRoute(
+      runtime.expanded,
+      request.newRoute,
+      boundary,
+      this.#graph,
+    );
+    if (problem !== null) {
+      return replacementFailure("INVALID_ROUTE", problem);
+    }
+
+    const committed = freezeExpandedRoute(request.newRoute);
+    runtime.expanded = committed;
+    this.#maxSteps = this.#transitionBudget();
+
+    const from = this.#log.size;
+    if (runtime.phase === "blocked") {
+      this.#resumeBlocked(runtime);
+      this.#settle();
+    }
+
+    return Object.freeze({
+      ok: true,
+      route: committed,
+      events: this.#log.since(from),
+    });
   }
 
   /**
@@ -518,18 +677,7 @@ export class SimulationEngine {
         continue;
       }
 
-      this.#emit({
-        simTime: this.#clock.simTime,
-        type: "vehicle.unblocked",
-        vehicleId: runtime.vehicleId,
-        routeId: runtime.expanded.routeId,
-        legIndex: runtime.legIndex,
-        edgeIndexInLeg: runtime.edgeIndexInLeg,
-        edgeId,
-        nodeId: runtime.currentNodeId ?? leg.fromNodeId,
-      });
-
-      this.#enterEdge(runtime, leg);
+      this.#resumeBlocked(runtime);
     }
 
     this.#settle();
@@ -564,10 +712,11 @@ export class SimulationEngine {
    *
    * Immutability: the returned arrays and the per-vehicle states are fresh and
    * frozen on every call. The route objects are the very ones the engine
-   * executes. `expandRoute` froze them (route, legs array, every leg and every
-   * edge-ID array), the engine never replaces them, so handing them out cannot
-   * let a caller alter the engine. Later graph changes do not alter them, which
-   * is the point: they are the committed traversal, not a fresh path search.
+   * executes, deeply frozen (route, legs array, every leg and every edge-ID
+   * array), so handing them out cannot let a caller alter the engine. A route
+   * is never mutated: only `replaceCommittedRoute` swaps in a new object with
+   * a higher version. Later graph changes do not alter them, which is the
+   * point: they are the committed traversal, not a fresh path search.
    */
   getRouteProgressSnapshot(): RouteProgressSnapshot {
     return Object.freeze({
@@ -876,6 +1025,36 @@ export class SimulationEngine {
     });
   }
 
+  /**
+   * Lets a blocked vehicle continue from its node along its (possibly just
+   * replaced) route: it enters the edge at its position, or, when a repaired
+   * leg has no edge left from here, arrives at the leg end.
+   */
+  #resumeBlocked(runtime: VehicleRuntime): void {
+    const leg = this.#requireLeg(runtime);
+    const edgeId = leg.edgeIds[runtime.edgeIndexInLeg] ?? null;
+    const nodeId = runtime.currentNodeId ?? leg.fromNodeId;
+
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "vehicle.unblocked",
+      vehicleId: runtime.vehicleId,
+      routeId: runtime.expanded.routeId,
+      legIndex: runtime.legIndex,
+      edgeIndexInLeg: runtime.edgeIndexInLeg,
+      edgeId,
+      nodeId,
+    });
+
+    runtime.phase = "traveling";
+    if (edgeId === null) {
+      this.#arriveAtLegEnd(runtime, leg);
+      return;
+    }
+
+    this.#enterEdge(runtime, leg);
+  }
+
   #arriveAtLegEnd(runtime: VehicleRuntime, leg: RouteLeg): void {
     runtime.completedLegIndexes.push(leg.legIndex);
     runtime.currentNodeId = leg.toNodeId;
@@ -949,6 +1128,17 @@ export class SimulationEngine {
     return edgeId;
   }
 
+  #transitionBudget(): number {
+    let budget = 0;
+    for (const runtime of this.#runtimes) {
+      for (const leg of runtime.expanded.legs) {
+        budget += leg.edgeIds.length + 2;
+      }
+    }
+
+    return budget * 4 + 64;
+  }
+
   #hasBlockedVehicle(): boolean {
     return this.#runtimes.some((runtime) => runtime.phase === "blocked");
   }
@@ -984,6 +1174,181 @@ export class SimulationEngine {
       completedAtSimTime: runtime.completedAtSimTime,
     });
   }
+}
+
+function replacementFailure(
+  reason: RouteReplacementFailureReason,
+  detail: string,
+): RouteReplacementResult {
+  return Object.freeze({ ok: false, reason, detail });
+}
+
+/** Name of the first field where two vehicle states differ, or null. */
+function firstStateMismatch(
+  actual: VehicleSimulationState,
+  expected: VehicleSimulationState,
+): string | null {
+  const keys = Object.keys(actual) as (keyof VehicleSimulationState)[];
+  for (const key of keys) {
+    const left: unknown = actual[key];
+    const right: unknown = expected[key];
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (
+        left.length !== right.length ||
+        left.some((value, index) => !Object.is(value, right[index]))
+      ) {
+        return key;
+      }
+      continue;
+    }
+
+    if (!Object.is(left, right)) {
+      return key;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Structural check of a replacement route against the committed one; see
+ * replaceCommittedRoute. Returns a description of the first problem, or null.
+ */
+function checkReplacementRoute(
+  current: ExpandedRoute,
+  next: ExpandedRoute,
+  boundary: RouteEdgePosition,
+  graph: RoadGraph,
+): string | null {
+  if (
+    next.routeId !== current.routeId ||
+    next.vehicleId !== current.vehicleId ||
+    next.depotNodeId !== current.depotNodeId
+  ) {
+    return `Replacement must keep route ${current.routeId}, vehicle ${current.vehicleId} and depot node ${current.depotNodeId}`;
+  }
+
+  if (next.version !== current.version + 1) {
+    return `Replacement version must be ${String(current.version + 1)}, got ${String(next.version)}`;
+  }
+
+  if (next.legs.length !== current.legs.length) {
+    return `Replacement has ${String(next.legs.length)} legs, expected ${String(current.legs.length)}`;
+  }
+
+  let changed = false;
+
+  for (const [legIndex, oldLeg] of current.legs.entries()) {
+    const newLeg = next.legs[legIndex];
+    if (newLeg === undefined) {
+      return `Replacement is missing leg ${String(legIndex)}`;
+    }
+
+    if (
+      newLeg.legIndex !== legIndex ||
+      newLeg.kind !== oldLeg.kind ||
+      newLeg.fromNodeId !== oldLeg.fromNodeId ||
+      newLeg.toNodeId !== oldLeg.toNodeId ||
+      newLeg.arrivalOrderId !== oldLeg.arrivalOrderId ||
+      newLeg.arrivalSequenceNo !== oldLeg.arrivalSequenceNo
+    ) {
+      return `Leg ${String(legIndex)} changes the stop sequence (index, kind, endpoints or arrival order)`;
+    }
+
+    if (!Number.isFinite(newLeg.duration) || newLeg.duration < 0) {
+      return `Leg ${String(legIndex)} has an invalid duration ${String(newLeg.duration)}`;
+    }
+
+    // Number of leading edges that are committed and must be kept verbatim.
+    const preserved =
+      legIndex < boundary.legIndex
+        ? oldLeg.edgeIds.length
+        : legIndex === boundary.legIndex
+          ? boundary.edgeIndexInLeg
+          : 0;
+
+    for (let index = 0; index < preserved; index++) {
+      if (newLeg.edgeIds[index] !== oldLeg.edgeIds[index]) {
+        return `Leg ${String(legIndex)} alters preserved edge ${String(index)} (${String(oldLeg.edgeIds[index])} -> ${String(newLeg.edgeIds[index])})`;
+      }
+    }
+
+    if (legIndex < boundary.legIndex) {
+      if (newLeg.edgeIds.length !== oldLeg.edgeIds.length) {
+        return `Leg ${String(legIndex)} is fully committed and cannot change`;
+      }
+      continue;
+    }
+
+    // The modifiable part starts where the preserved prefix ends.
+    let node = oldLeg.fromNodeId;
+    const lastPreserved = preserved > 0 ? oldLeg.edgeIds[preserved - 1] : undefined;
+    if (lastPreserved !== undefined) {
+      node = graph.getEdge(lastPreserved).toNodeId;
+    }
+
+    for (let index = preserved; index < newLeg.edgeIds.length; index++) {
+      const edgeId = newLeg.edgeIds[index] ?? "";
+      let edge;
+      try {
+        edge = graph.getEdge(edgeId);
+      } catch {
+        return `Leg ${String(legIndex)} uses unknown edge ${edgeId}`;
+      }
+
+      if (edge.status !== "open") {
+        return `Leg ${String(legIndex)} uses closed edge ${edgeId}`;
+      }
+
+      if (edge.fromNodeId !== node) {
+        return `Leg ${String(legIndex)} is not contiguous: edge ${edgeId} starts at ${edge.fromNodeId}, expected ${node}`;
+      }
+
+      node = edge.toNodeId;
+    }
+
+    if (node !== newLeg.toNodeId) {
+      return `Leg ${String(legIndex)} ends at ${node}, expected ${newLeg.toNodeId}`;
+    }
+
+    if (
+      newLeg.edgeIds.length !== oldLeg.edgeIds.length ||
+      newLeg.edgeIds.some((edgeId, index) => edgeId !== oldLeg.edgeIds[index])
+    ) {
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return "Replacement does not change the committed path";
+  }
+
+  return null;
+}
+
+/** A deep-frozen copy, so later changes to the caller's object cannot leak in. */
+function freezeExpandedRoute(route: ExpandedRoute): ExpandedRoute {
+  return Object.freeze({
+    routeId: route.routeId,
+    vehicleId: route.vehicleId,
+    version: route.version,
+    depotNodeId: route.depotNodeId,
+    legs: Object.freeze(
+      route.legs.map((leg) =>
+        Object.freeze({
+          legIndex: leg.legIndex,
+          kind: leg.kind,
+          fromNodeId: leg.fromNodeId,
+          toNodeId: leg.toNodeId,
+          arrivalOrderId: leg.arrivalOrderId,
+          arrivalSequenceNo: leg.arrivalSequenceNo,
+          edgeIds: Object.freeze([...leg.edgeIds]),
+          duration: leg.duration,
+        }),
+      ),
+    ),
+    totalTravelTime: route.totalTravelTime,
+  });
 }
 
 function compareIds(a: string, b: string): number {

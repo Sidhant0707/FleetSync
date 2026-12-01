@@ -85,8 +85,10 @@ export interface VehicleBlockedEvent
 }
 
 /**
- * A blocked vehicle may proceed: the edge it now enters follows immediately
- * as `vehicle.edge_entered`.
+ * A blocked vehicle may proceed, after a reopening or a route replacement.
+ * The edge it now enters follows immediately as `vehicle.edge_entered`.
+ * `edgeId` is null only when a replaced leg has no edge left from `nodeId`,
+ * in which case the vehicle arrives at the leg end at once.
  */
 export interface VehicleUnblockedEvent
   extends SimulationEventBase<"vehicle.unblocked"> {
@@ -94,7 +96,7 @@ export interface VehicleUnblockedEvent
   readonly routeId: string;
   readonly legIndex: number;
   readonly edgeIndexInLeg: number;
-  readonly edgeId: string;
+  readonly edgeId: string | null;
   readonly nodeId: string;
 }
 
