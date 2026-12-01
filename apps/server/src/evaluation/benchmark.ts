@@ -1,0 +1,175 @@
+import { generateInstance, type TierId } from "./instance.js";
+import { buildScenario, runBaseline, type ScenarioId } from "./scenarios.js";
+import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
+
+/**
+ * Benchmark runner and report (Phase 3, M6.2).
+ *
+ * For every tier x scenario x seed one instance is generated, its events are
+ * derived once, and every strategy runs on its own fresh copy of the graph.
+ * All outputs except the wall-clock latencies are deterministic.
+ *
+ * Reported per tier x scenario x strategy as mean and sample standard
+ * deviation over seeds, each metric on its own (no single score). Derived:
+ *   service rate         delivered / total orders
+ *   travel overhead      travel time vs the same seed's S1 run of the same
+ *                        strategy (only for runs that completed and
+ *                        delivered everything)
+ *   latency ratio        fleetsync mean latency / cold mean latency
+ *   local repair rate    affecting events resolved without the fallback
+ *   recovery efficiency  (undelivered_static - undelivered_fleetsync) /
+ *                        undelivered_static; N/A when static-only lost none
+ * BenchmarkCost (secondary, Notion policy weights; lateness is N/A because
+ * time windows are not implemented): travel + 30 x (vehicles used - 1)
+ * + 5 x stop churn.
+ */
+
+export interface BenchmarkConfig {
+  readonly tiers: readonly TierId[];
+  readonly scenarios: readonly ScenarioId[];
+  readonly seeds: readonly number[];
+  readonly strategies: readonly StrategyId[];
+}
+
+export interface BenchmarkRow extends RunMetrics {
+  readonly tier: TierId;
+  readonly scenario: ScenarioId;
+  readonly seed: number;
+  readonly baselineMakespan: number;
+  readonly benchmarkCost: number;
+}
+
+export function benchmarkCost(m: RunMetrics): number {
+  return m.totalTravelTime + 30 * Math.max(0, m.vehiclesUsed - 1) + 5 * m.stopChurn;
+}
+
+export function runBenchmark(
+  config: BenchmarkConfig,
+  onRow?: (row: BenchmarkRow) => void,
+): BenchmarkRow[] {
+  const rows: BenchmarkRow[] = [];
+  for (const tier of config.tiers) {
+    for (const seed of config.seeds) {
+      const instance = generateInstance(tier, seed);
+      const baseline = runBaseline(instance);
+      for (const scenario of config.scenarios) {
+        const events = buildScenario(scenario, instance, baseline);
+        for (const strategy of config.strategies) {
+          const metrics = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+          const row: BenchmarkRow = {
+            tier,
+            scenario,
+            seed,
+            baselineMakespan: baseline.makespan,
+            ...metrics,
+            benchmarkCost: benchmarkCost(metrics),
+          };
+          rows.push(row);
+          onRow?.(row);
+        }
+      }
+    }
+  }
+  return rows;
+}
+
+export const CSV_COLUMNS = [
+  "tier", "scenario", "seed", "strategy", "totalOrders", "delivered", "unreachable",
+  "blockedVehicles", "completed", "makespan", "baselineMakespan", "totalTravelTime",
+  "vehiclesUsed", "events", "affectingEvents", "latencyMeanMs", "latencyMaxMs",
+  "routeChanges", "stopChurn", "fallbackEvents", "invariantViolations", "benchmarkCost",
+] as const;
+
+export function toCsv(rows: readonly BenchmarkRow[]): string {
+  const lines = [CSV_COLUMNS.join(",")];
+  for (const row of rows) {
+    lines.push(
+      CSV_COLUMNS.map((column) => {
+        const value = row[column];
+        if (value === null) return "";
+        if (typeof value === "number" && !Number.isInteger(value)) return value.toFixed(4);
+        return String(value);
+      }).join(","),
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+interface Stat {
+  readonly mean: number;
+  readonly sd: number;
+  readonly n: number;
+}
+
+export function stat(values: readonly number[]): Stat {
+  const n = values.length;
+  if (n === 0) return { mean: Number.NaN, sd: Number.NaN, n };
+  const mean = values.reduce((a, b) => a + b, 0) / n;
+  const sd = n < 2 ? 0 : Math.sqrt(values.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1));
+  return { mean, sd, n };
+}
+
+const fmt = (s: Stat, digits = 1): string =>
+  Number.isNaN(s.mean) ? "N/A" : `${s.mean.toFixed(digits)} ± ${s.sd.toFixed(digits)}`;
+
+export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfig, environment: string): string {
+  const out: string[] = [];
+  out.push("# FleetSync evaluation results", "");
+  out.push(`Seeds: ${config.seeds.join(", ")} (n=${String(config.seeds.length)} per cell). ${environment}`, "");
+  out.push(
+    "Mean ± sample SD over seeds. Every metric is reported on its own. Latency is wall clock and machine-dependent; everything else is deterministic.",
+    "",
+  );
+
+  for (const tier of config.tiers) {
+    out.push(`## Tier ${tier}`, "");
+    for (const scenario of config.scenarios) {
+      const cell = rows.filter((r) => r.tier === tier && r.scenario === scenario);
+      if (cell.length === 0) continue;
+      out.push(`### ${scenario}`, "");
+      out.push(
+        "| Strategy | Service rate % | Unreachable | Blocked veh. | Travel time | Travel overhead vs S1 % | Mean latency ms | Max latency ms | Route changes | Stop churn | Fallback events | Invariant violations | BenchmarkCost |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+      );
+      for (const strategy of config.strategies) {
+        const runs = cell.filter((r) => r.strategy === strategy);
+        if (runs.length === 0) continue;
+        const overhead = runs.flatMap((r) => {
+          const s1 = rows.find(
+            (x) => x.tier === tier && x.seed === r.seed && x.strategy === strategy && x.scenario === "S1_none",
+          );
+          return s1 !== undefined && r.completed && r.delivered === r.totalOrders && s1.totalTravelTime > 0
+            ? [(100 * (r.totalTravelTime - s1.totalTravelTime)) / s1.totalTravelTime]
+            : [];
+        });
+        out.push(
+          `| ${strategy} | ${fmt(stat(runs.map((r) => (100 * r.delivered) / r.totalOrders)))} | ${fmt(stat(runs.map((r) => r.unreachable)), 2)} | ${fmt(stat(runs.map((r) => r.blockedVehicles)), 2)} | ${fmt(stat(runs.map((r) => r.totalTravelTime)))} | ${overhead.length === 0 ? "N/A" : `${fmt(stat(overhead))} (n=${String(overhead.length)})`} | ${fmt(stat(runs.map((r) => r.latencyMeanMs)), 2)} | ${fmt(stat(runs.map((r) => r.latencyMaxMs)), 2)} | ${fmt(stat(runs.map((r) => r.routeChanges)))} | ${fmt(stat(runs.map((r) => r.stopChurn)))} | ${fmt(stat(runs.map((r) => r.fallbackEvents)), 2)} | ${String(runs.reduce((a, r) => a + r.invariantViolations, 0))} | ${fmt(stat(runs.map((r) => r.benchmarkCost)))} |`,
+        );
+      }
+
+      const fs = cell.filter((r) => r.strategy === "fleetsync");
+      const cold = cell.filter((r) => r.strategy === "cold");
+      const so = cell.filter((r) => r.strategy === "static_only");
+      const derived: string[] = [];
+      const coldLatency = stat(cold.map((r) => r.latencyMeanMs)).mean;
+      const fsLatency = stat(fs.map((r) => r.latencyMeanMs)).mean;
+      if (fs.length > 0 && cold.length > 0 && coldLatency > 0 && fs.some((r) => r.events > 0)) {
+        derived.push(`latency ratio fleetsync/cold = ${(fsLatency / coldLatency).toFixed(3)}`);
+      }
+      const affecting = fs.reduce((a, r) => a + r.affectingEvents, 0);
+      if (affecting > 0) {
+        const local = fs.reduce((a, r) => a + Math.max(0, r.affectingEvents - r.fallbackEvents), 0);
+        derived.push(`local repair rate = ${((100 * local) / affecting).toFixed(1)}% of ${String(affecting)} affecting events`);
+      }
+      const lostStatic = so.reduce((a, r) => a + (r.totalOrders - r.delivered), 0);
+      const lostFs = fs.reduce((a, r) => a + (r.totalOrders - r.delivered), 0);
+      derived.push(
+        lostStatic === 0
+          ? "recovery efficiency = N/A (static-only lost no orders)"
+          : `recovery efficiency = ${((100 * (lostStatic - lostFs)) / lostStatic).toFixed(1)}% (undelivered: static-only ${String(lostStatic)}, fleetsync ${String(lostFs)})`,
+      );
+      out.push("", `Derived: ${derived.join("; ")}.`, "");
+    }
+  }
+  return `${out.join("\n")}\n`;
+}

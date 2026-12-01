@@ -1,0 +1,204 @@
+import { describe, expect, it } from "vitest";
+
+import { runBenchmark, stat, toCsv, toMarkdown, CSV_COLUMNS } from "./benchmark.js";
+import { generateInstance } from "./instance.js";
+import { buildScenario, runBaseline, SCENARIOS } from "./scenarios.js";
+import { churnBetween, nearestNeighbourRoutes, runStrategy, STRATEGIES } from "./strategies.js";
+
+describe("generateInstance", () => {
+  it("is a pure function of tier and seed", () => {
+    const a = generateInstance("A", 3);
+    const b = generateInstance("A", 3);
+    expect({ orders: a.orders, vehicles: a.vehicles, routes: a.staticRoutes }).toEqual({
+      orders: b.orders,
+      vehicles: b.vehicles,
+      routes: b.staticRoutes,
+    });
+    expect(a.buildGraph().getOutgoingEdges("n0_0")).toEqual(b.buildGraph().getOutgoingEdges("n0_0"));
+    expect(generateInstance("A", 4).orders).not.toEqual(a.orders);
+  });
+
+  it("builds a fresh graph each time and a complete static plan", () => {
+    const instance = generateInstance("A", 1);
+    const g1 = instance.buildGraph();
+    g1.closeEdge(g1.getOutgoingEdges("n0_0")[0]?.id as string);
+    expect(instance.buildGraph().getOutgoingEdges("n0_0")[0]?.status).toBe("open");
+
+    expect(instance.orders).toHaveLength(15);
+    expect(instance.vehicles).toHaveLength(3);
+    const assigned = instance.staticRoutes.flatMap((r) => r.stops.map((s) => s.orderId)).sort();
+    expect(assigned).toEqual(instance.orders.map((o) => o.id).sort());
+    expect(new Set(instance.orders.map((o) => o.nodeId)).size).toBe(15);
+  });
+
+  it("has one-way streets but stays strongly connected", () => {
+    const instance = generateInstance("B", 2);
+    const graph = instance.buildGraph();
+    const nodes = Array.from({ length: 81 }, (_, i) => `n${String(Math.floor(i / 9))}_${String(i % 9)}`);
+    const edges = nodes.flatMap((n) => graph.getOutgoingEdges(n));
+    // A full bidirectional 9x9 grid has 2 * 2 * 9 * 8 = 288 edges.
+    expect(edges.length).toBeLessThan(288);
+    const reach = (forward: boolean): number => {
+      const seen = new Set(["n0_0"]);
+      const stack = ["n0_0"];
+      while (stack.length > 0) {
+        const at = stack.pop() as string;
+        for (const e of edges) {
+          const [from, to] = forward ? [e.fromNodeId, e.toNodeId] : [e.toNodeId, e.fromNodeId];
+          if (from === at && !seen.has(to)) {
+            seen.add(to);
+            stack.push(to);
+          }
+        }
+      }
+      return seen.size;
+    };
+    expect(reach(true)).toBe(81);
+    expect(reach(false)).toBe(81);
+  });
+});
+
+describe("buildScenario", () => {
+  const instance = generateInstance("A", 5);
+  const baseline = runBaseline(instance);
+
+  it("derives events inside the run, on edges the plan uses later", () => {
+    expect(baseline.makespan).toBeGreaterThan(0);
+    expect(buildScenario("S1_none", instance, baseline)).toEqual([]);
+
+    const closure = buildScenario("S2_closure", instance, baseline);
+    expect(closure).toHaveLength(1);
+    const event = closure[0];
+    if (event?.type !== "road_closed") throw new Error("expected a closure");
+    expect(
+      baseline.entries.some((e) => e.edgeId === event.edgeId && e.simTime > event.effectiveTime),
+    ).toBe(true);
+
+    const reopen = buildScenario("S2_closure_reopen", instance, baseline);
+    expect(reopen.map((e) => e.type)).toEqual(["road_closed", "road_reopened"]);
+    expect(buildScenario("S2_multi_closure", instance, baseline)).toHaveLength(3);
+    expect(buildScenario("S2_retime", instance, baseline).every((e) => e.type === "travel_time_changed")).toBe(true);
+  });
+
+  it("isolation closes every edge into one future stop", () => {
+    const events = buildScenario("S2_isolation", instance, baseline);
+    const graph = instance.buildGraph();
+    const targets = new Set(events.map((e) => (e.type === "road_closed" ? graph.getEdge(e.edgeId).toNodeId : "")));
+    expect(targets.size).toBe(1);
+    expect(events.length).toBeGreaterThan(0);
+  });
+
+  it("is deterministic and has unique event IDs", () => {
+    for (const scenario of SCENARIOS) {
+      const events = buildScenario(scenario, instance, baseline);
+      expect(buildScenario(scenario, instance, baseline)).toEqual(events);
+      expect(new Set(events.map((e) => e.id)).size).toBe(events.length);
+    }
+  });
+});
+
+describe("runStrategy", () => {
+  const deterministic = (m: ReturnType<typeof runStrategy>): unknown => ({
+    ...m,
+    latencyMeanMs: 0,
+    latencyMaxMs: 0,
+  });
+
+  it("never violates a fleet invariant, in any scenario or strategy", () => {
+    for (const seed of [1, 2, 3]) {
+      const instance = generateInstance("A", seed);
+      const baseline = runBaseline(instance);
+      for (const scenario of SCENARIOS) {
+        const events = buildScenario(scenario, instance, baseline);
+        for (const strategy of STRATEGIES) {
+          const metrics = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+          expect(`${scenario}/${strategy}: ${String(metrics.invariantViolations)}`).toBe(`${scenario}/${strategy}: 0`);
+          expect(metrics.delivered + metrics.unreachable).toBeLessThanOrEqual(metrics.totalOrders);
+        }
+      }
+    }
+  });
+
+  it("without disruptions every strategy delivers everything; repair strategies equal the static plan", () => {
+    const instance = generateInstance("A", 2);
+    const baseline = runBaseline(instance);
+    const results = STRATEGIES.map((s) => runStrategy(s, instance, [], { horizon: baseline.makespan * 6 }));
+    for (const r of results) {
+      expect(r).toMatchObject({ delivered: 15, completed: true, routeChanges: 0, stopChurn: 0 });
+    }
+    const [, staticOnly, cold, fleetsync] = results;
+    expect(staticOnly?.makespan).toBe(baseline.makespan);
+    expect(cold?.totalTravelTime).toBe(staticOnly?.totalTravelTime);
+    expect(fleetsync?.totalTravelTime).toBe(staticOnly?.totalTravelTime);
+  });
+
+  it("is deterministic apart from wall-clock latency", () => {
+    const instance = generateInstance("A", 4);
+    const baseline = runBaseline(instance);
+    const events = buildScenario("S2_multi_closure", instance, baseline);
+    for (const strategy of STRATEGIES) {
+      expect(deterministic(runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 }))).toEqual(
+        deterministic(runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 })),
+      );
+    }
+  });
+
+  it("only the repair strategies re-plan; FleetSync uses the fallback on isolation", () => {
+    let fallbacks = 0;
+    for (const seed of [1, 2, 3, 4]) {
+      const instance = generateInstance("A", seed);
+      const baseline = runBaseline(instance);
+      const events = buildScenario("S2_isolation", instance, baseline);
+      const run = (s: (typeof STRATEGIES)[number]): ReturnType<typeof runStrategy> =>
+        runStrategy(s, instance, events, { horizon: baseline.makespan * 6 });
+      expect(run("static_only").routeChanges).toBe(0);
+      expect(run("naive").routeChanges).toBe(0);
+      fallbacks += run("fleetsync").fallbackEvents;
+    }
+    expect(fallbacks).toBeGreaterThan(0);
+  });
+
+  it("naive routes cover every order within capacity", () => {
+    const instance = generateInstance("B", 1);
+    const routes = nearestNeighbourRoutes(instance, instance.buildGraph());
+    const ids = routes.flatMap((r) => r.stops.map((s) => s.orderId)).sort();
+    expect(ids).toEqual(instance.orders.map((o) => o.id).sort());
+    for (const r of routes) {
+      const load = r.stops.reduce((sum, s) => sum + (instance.orders.find((o) => o.id === s.orderId)?.demand ?? 0), 0);
+      expect(load).toBeLessThanOrEqual(instance.vehicles[0]?.capacity ?? 0);
+    }
+  });
+});
+
+describe("churnBetween", () => {
+  const m = (entries: Record<string, string[]>): Map<string, string[]> => new Map(Object.entries(entries));
+
+  it("counts drops, additions and the minimum moves, not shifted positions", () => {
+    expect(churnBetween(m({ v: ["a", "b", "c"] }), m({ v: ["a", "b", "c"] }))).toBe(0);
+    expect(churnBetween(m({ v: ["a", "b", "c", "d"] }), m({ v: ["b", "c", "d"] }))).toBe(1); // drop a
+    expect(churnBetween(m({ v: ["a", "b", "c"] }), m({ v: ["a", "c", "b"] }))).toBe(1); // move one
+    expect(churnBetween(m({ v: ["b"] }), m({ v: ["b", "x"] }))).toBe(1); // re-insert x
+    expect(churnBetween(m({ v: ["a", "b", "c"] }), m({ v: ["c", "b", "a"] }))).toBe(2);
+  });
+});
+
+describe("benchmark report", () => {
+  it("runs a small grid and renders CSV and markdown", () => {
+    const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S2_closure"] as const, seeds: [1, 2], strategies: STRATEGIES };
+    const rows = runBenchmark(config);
+    expect(rows).toHaveLength(2 * 2 * 4);
+    const csv = toCsv(rows).trim().split("\n");
+    expect(csv[0]).toBe(CSV_COLUMNS.join(","));
+    expect(csv).toHaveLength(rows.length + 1);
+    const md = toMarkdown(rows, config, "test");
+    expect(md).toContain("## Tier A");
+    expect(md).toContain("### S2_closure");
+    expect(md).toContain("| fleetsync |");
+  });
+
+  it("computes mean and sample SD", () => {
+    expect(stat([2, 4, 4, 4, 5, 5, 7, 9])).toMatchObject({ mean: 5, n: 8 });
+    expect(stat([2, 4, 4, 4, 5, 5, 7, 9]).sd).toBeCloseTo(2.138, 3);
+    expect(stat([3])).toEqual({ mean: 3, sd: 0, n: 1 });
+  });
+});

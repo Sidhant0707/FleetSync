@@ -10,6 +10,7 @@
     "start": "node dist/server.js",
     "build": "tsc -p tsconfig.json",
     "test": "node vitest-run.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bench": "tsx src/evaluation/runBenchmarks.ts"
   }
 }
