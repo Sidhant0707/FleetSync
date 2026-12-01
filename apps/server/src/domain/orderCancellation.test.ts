@@ -240,20 +240,22 @@ describe("order_cancelled processing (M7.2)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// orchestrator boundary until M7.4
+// orchestrator (M7.4 replaces the M7.2 placeholder)
 // ---------------------------------------------------------------------------
 
-describe("orchestrator and order_cancelled before M7.4", () => {
-  it("reports the cancellation as applied with repair skipped, and changes no route", () => {
+describe("orchestrator and order_cancelled", () => {
+  it("removes a modifiable stop instead of skipping the repair", () => {
     const { graph, engine } = setup({ block: true });
     const orchestrator = new OperationalEventOrchestrator({ engine, graph, orders: ORDERS, vehicles: VEHICLES });
-    const routeBefore = engine.getRouteProgressSnapshot().routes[0];
 
     const result = orchestrator.handle(cancel("e1", 3, "B"));
 
     expect(result.processing.status).toBe("applied");
-    expect(result.repair).toEqual({ status: "skipped", reason: "CANCELLATION_REPAIR_DEFERRED" });
-    expect(engine.getRouteProgressSnapshot().routes[0]).toBe(routeBefore);
+    expect(result.repair).toMatchObject({
+      status: "cancellation",
+      cancellation: { kind: "spliced", orderId: "B", vehicleId: "v1", legIndex: 1, fromVersion: 1, toVersion: 2 },
+      invariants: { ok: true },
+    });
     expect(orchestrator.getOrders().find((o) => o.id === "B")?.status).toBe("cancelled");
   });
 });

@@ -5,6 +5,7 @@ import {
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute, RouteLegKind } from "./routeExpansion.js";
 import type {
+  OrderDeliveryRecord,
   RouteProgressSnapshot,
   VehicleSimulationState,
 } from "./simulation.js";
@@ -30,6 +31,20 @@ import type { Order, Vehicle } from "./types.js";
  *                     on a route and held in the UNREACHABLE pool.
  *   CAPACITY          route orders plus orders held for that vehicle do not
  *                     exceed its capacity (held orders are still on board).
+ *                     Cancelled orders no longer count (M7.4).
+ *   ORDER_STATUS      (M7.4, checked only when `deliveries` is given) order
+ *                     history agrees with independent evidence, the engine's
+ *                     delivery records:
+ *                       - no order is delivered more than once;
+ *                       - each vehicle's servedOrderIds equals, in order, the
+ *                         delivery records of that vehicle;
+ *                       - no order is both served and skipped;
+ *                       - a pending skip is an order on that vehicle's route
+ *                         that it has not passed;
+ *                       - a cancelled order has no delivery, is not held, and
+ *                         is on a route only as a skipped or pending-skip stop.
+ *                     A contradiction is reported even when the derived
+ *                     display status hides it (e.g. cancelled and served).
  *
  * Hazards are reported separately and are not violations: a closed edge in a
  * vehicle's modifiable suffix is a known, explicit state after a failed
@@ -41,7 +56,8 @@ export type FleetInvariant =
   | "COMMITMENT"
   | "ROUTE_STRUCTURE"
   | "UNIQUE_ASSIGNMENT"
-  | "CAPACITY";
+  | "CAPACITY"
+  | "ORDER_STATUS";
 
 export interface FleetInvariantViolation {
   readonly invariant: FleetInvariant;
@@ -62,6 +78,11 @@ export interface FleetInvariantInput {
   readonly vehicles: readonly Vehicle[];
   /** UNREACHABLE pool: orderId -> vehicleId still carrying it. */
   readonly heldOrders?: ReadonlyMap<string, string>;
+  /**
+   * The engine's delivery records (SimulationState.deliveries). When given,
+   * ORDER_STATUS is checked; when omitted it is skipped.
+   */
+  readonly deliveries?: readonly OrderDeliveryRecord[];
 }
 
 export interface FleetInvariantReport {
@@ -79,6 +100,9 @@ export function checkFleetInvariants(
   const violations: FleetInvariantViolation[] = [];
   const hazards: FleetHazard[] = [];
   const held = input.heldOrders ?? new Map<string, string>();
+  const cancelled = new Set(
+    input.orders.filter((o) => o.status === "cancelled").map((o) => o.id),
+  );
 
   const states = new Map<string, VehicleSimulationState>();
   for (const state of snapshot.vehicleStates) {
@@ -136,10 +160,12 @@ export function checkFleetInvariants(
         );
       }
       owner.set(leg.arrivalOrderId, `route ${route.routeId}`);
-      demand += demandOf(input.orders, leg.arrivalOrderId, fail);
+      if (!cancelled.has(leg.arrivalOrderId)) {
+        demand += demandOf(input.orders, leg.arrivalOrderId, fail);
+      }
     }
     for (const [orderId, holder] of held) {
-      if (holder === vehicleId) {
+      if (holder === vehicleId && !cancelled.has(orderId)) {
         demand += demandOf(input.orders, orderId, fail);
       }
     }
@@ -176,6 +202,12 @@ export function checkFleetInvariants(
         }
       }
     }
+  }
+
+  if (input.deliveries !== undefined) {
+    violations.push(
+      ...orderStatusViolations(routes, states, input.deliveries, cancelled, held),
+    );
   }
 
   for (const state of snapshot.vehicleStates) {
@@ -266,6 +298,94 @@ function structureProblem(route: ExpandedRoute, graph: RoadGraph): string | null
   }
 
   return null;
+}
+
+function orderStatusViolations(
+  routes: readonly ExpandedRoute[],
+  states: ReadonlyMap<string, VehicleSimulationState>,
+  deliveries: readonly OrderDeliveryRecord[],
+  cancelled: ReadonlySet<string>,
+  held: ReadonlyMap<string, string>,
+): FleetInvariantViolation[] {
+  const found: FleetInvariantViolation[] = [];
+  const fail = (vehicleId: string | null, detail: string): void => {
+    found.push({ invariant: "ORDER_STATUS", vehicleId, detail });
+  };
+
+  const deliveryCount = new Map<string, number>();
+  for (const record of deliveries) {
+    deliveryCount.set(record.orderId, (deliveryCount.get(record.orderId) ?? 0) + 1);
+  }
+  for (const [orderId, count] of [...deliveryCount].sort((a, b) => compareIds(a[0], b[0]))) {
+    if (count > 1) {
+      fail(null, `Order ${orderId} has ${String(count)} delivery records`);
+    }
+    if (cancelled.has(orderId)) {
+      fail(null, `Cancelled order ${orderId} has a delivery record`);
+    }
+  }
+  for (const orderId of [...held.keys()].sort(compareIds)) {
+    if (cancelled.has(orderId)) {
+      fail(null, `Cancelled order ${orderId} is held in the UNREACHABLE pool`);
+    }
+  }
+
+  for (const route of routes) {
+    const vehicleId = route.vehicleId;
+    const state = states.get(vehicleId);
+    if (state === undefined) {
+      continue; // reported as COMMITMENT
+    }
+
+    const recorded = deliveries
+      .filter((record) => record.vehicleId === vehicleId)
+      .map((record) => record.orderId);
+    if (
+      recorded.length !== state.servedOrderIds.length ||
+      recorded.some((orderId, index) => orderId !== state.servedOrderIds[index])
+    ) {
+      fail(
+        vehicleId,
+        `Vehicle ${vehicleId} servedOrderIds [${state.servedOrderIds.join(", ")}] differ from its delivery records [${recorded.join(", ")}]`,
+      );
+    }
+
+    const skipped = new Set(state.skippedOrderIds);
+    for (const orderId of state.servedOrderIds) {
+      if (skipped.has(orderId)) {
+        fail(vehicleId, `Order ${orderId} is both served and skipped by ${vehicleId}`);
+      }
+    }
+
+    const ahead = new Set(
+      state.phase === "completed"
+        ? []
+        : route.legs
+            .slice(state.phase === "servicing" ? state.legIndex + 1 : state.legIndex)
+            .flatMap((leg) => (leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId])),
+    );
+    const pending = new Set(state.pendingSkipOrderIds);
+    for (const orderId of state.pendingSkipOrderIds) {
+      if (!ahead.has(orderId)) {
+        fail(vehicleId, `Pending skip ${orderId} is not a stop ahead on the route of ${vehicleId}`);
+      }
+    }
+
+    for (const leg of route.legs) {
+      const orderId = leg.arrivalOrderId;
+      if (orderId === null || !cancelled.has(orderId)) {
+        continue;
+      }
+      if (!skipped.has(orderId) && !pending.has(orderId)) {
+        fail(
+          vehicleId,
+          `Cancelled order ${orderId} is on route ${route.routeId} without being skipped or pending a skip`,
+        );
+      }
+    }
+  }
+
+  return found;
 }
 
 function demandOf(
