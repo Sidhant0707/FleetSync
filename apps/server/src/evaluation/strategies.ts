@@ -27,6 +27,13 @@ import type { BenchmarkInstance } from "./instance.js";
  *
  * Every strategy retries blocked vehicles after a reopening (the engine
  * behaviour of a waiting vehicle), so "no repair" means no re-planning.
+ *
+ * Order cancellation (M7.5, S6): naive and static-only do not react: each
+ * vehicle still drives to a cancelled stop, but the engine skips its service
+ * (an inactive order is never delivered). Cold re-plans every vehicle with all
+ * cancelled orders excluded and then skips any cancelled stop it could not
+ * remove (a committed one). FleetSync uses the orchestrator (M7.4). Cancelled
+ * orders count neither as delivered nor as undelivered.
  */
 
 export const STRATEGIES = ["naive", "static_only", "cold", "fleetsync"] as const;
@@ -35,6 +42,13 @@ export type StrategyId = (typeof STRATEGIES)[number];
 export interface RunMetrics {
   readonly strategy: StrategyId;
   readonly totalOrders: number;
+  /** Orders cancelled by an applied event (never delivered, M7.5). */
+  readonly cancelledOrders: number;
+  /**
+   * Stops a vehicle reached without serving them (order.skipped): cancelled
+   * stops that were driven to instead of removed from the plan.
+   */
+  readonly skippedStops: number;
   readonly delivered: number;
   /** Orders taken off routes as unreachable and still undelivered. */
   readonly unreachable: number;
@@ -112,6 +126,7 @@ export function runStrategy(
       ? new OperationalEventProcessor({ engine, graph, orders: instance.orders, vehicles: instance.vehicles })
       : null;
   const coldHeld = new Map<string, string>();
+  const processorCancelled = new Set<string>();
 
   const latencies: number[] = [];
   let modifiedRoutes = 0;
@@ -132,13 +147,23 @@ export function runStrategy(
       ? new Map(orchestrator.getUnreachableOrders().map((u) => [u.orderId, u.vehicleId]))
       : coldHeld;
 
+  /** Orders with derived statuses (cancellations included). */
+  const currentOrders = (): readonly Order[] =>
+    orchestrator?.getOrders() ?? processor?.getOrders() ?? instance.orders;
+  const cancelledIds = (): string[] =>
+    currentOrders()
+      .filter((o) => o.status === "cancelled")
+      .map((o) => o.id);
+
+  // ORDER_STATUS is checked too, against the engine's delivery records (M7.5).
   const check = (): void => {
     invariantViolations += checkFleetInvariants({
       snapshot: engine.getRouteProgressSnapshot(),
       graph,
-      orders: instance.orders,
+      orders: currentOrders(),
       vehicles: instance.vehicles,
       heldOrders: held(),
+      deliveries: engine.getState().deliveries,
     }).violations.length;
   };
 
@@ -157,14 +182,26 @@ export function runStrategy(
       if (result.repair?.status === "completed" && result.repair.fallbacks.length > 0) {
         fallbackEvents += 1;
       }
+      if (result.repair?.status === "cancellation" && result.repair.cancellation.kind === "replanned") {
+        fallbackEvents += 1;
+      }
     } else if (processor !== null) {
       const result = processor.process(event);
       if (result.status === "applied") {
+        // An applied cancellation is final, so a set kept here is exact and
+        // keeps status derivation out of the timed section.
+        if (event.type === "order_cancelled") {
+          processorCancelled.add(event.orderId);
+          coldHeld.delete(event.orderId);
+        }
         if (strategy === "cold") {
-          coldReplan(engine, graph, instance, coldHeld);
+          coldReplan(engine, graph, instance, coldHeld, [...processorCancelled]);
         }
         if (event.type === "road_reopened") {
           engine.retryBlockedVehicles();
+        }
+        if (event.type === "order_cancelled") {
+          skipCancelledAhead(engine, processorCancelled);
         }
       }
     }
@@ -239,6 +276,8 @@ export function runStrategy(
   return Object.freeze({
     strategy,
     totalOrders: instance.orders.length,
+    cancelledOrders: cancelledIds().length,
+    skippedStops: engine.getEvents().filter((e) => e.type === "order.skipped").length,
     delivered: state.deliveries.length,
     unreachable: [...held().keys()].filter((id) => !state.deliveries.some((d) => d.orderId === id)).length,
     blockedVehicles: state.vehicles.filter((v) => v.phase === "blocked").length,
@@ -272,6 +311,7 @@ function coldReplan(
   graph: RoadGraph,
   instance: BenchmarkInstance,
   held: Map<string, string>,
+  cancelledOrderIds: readonly string[],
 ): void {
   for (const vehicle of [...instance.vehicles].sort((a, b) => (a.id < b.id ? -1 : 1))) {
     const result = planFallback({
@@ -283,6 +323,7 @@ function coldReplan(
       heldOrderIds: [...held.entries()].filter(([, v]) => v === vehicle.id).map(([o]) => o),
       start: "cold",
       churnGuard: false,
+      excludedOrderIds: cancelledOrderIds,
       maxPasses: 10_000,
       maxEvaluations: 10_000_000,
     });
@@ -300,6 +341,40 @@ function coldReplan(
     if (committed.ok) {
       for (const orderId of plan.reinserted) held.delete(orderId);
       for (const orderId of plan.dropped) held.set(orderId, plan.vehicleId);
+    }
+  }
+}
+
+/**
+ * Makes the engine skip every cancelled stop still ahead on a route that is
+ * not already pending a skip (the no-repair response to a cancellation, and
+ * cold's response for stops it could not remove). One request at a time on a
+ * fresh snapshot, because each success changes the vehicle state.
+ */
+function skipCancelledAhead(engine: SimulationEngine, cancelled: ReadonlySet<string>): void {
+  for (;;) {
+    const snapshot = engine.getRouteProgressSnapshot();
+    let request: Parameters<SimulationEngine["cancelStopService"]>[0] | null = null;
+    snapshot.routes.forEach((route, index) => {
+      const state = snapshot.vehicleStates[index];
+      if (request !== null || state === undefined || state.phase === "completed") return;
+      const from = state.phase === "servicing" ? state.legIndex + 1 : state.legIndex;
+      for (const leg of route.legs.slice(from)) {
+        const orderId = leg.arrivalOrderId;
+        if (orderId !== null && cancelled.has(orderId) && !state.pendingSkipOrderIds.includes(orderId)) {
+          request = {
+            vehicleId: route.vehicleId,
+            orderId,
+            expectedSimTime: snapshot.simTime,
+            expectedRoute: route,
+            expectedVehicleState: state,
+          };
+          return;
+        }
+      }
+    });
+    if (request === null || !engine.cancelStopService(request).ok) {
+      return;
     }
   }
 }
@@ -386,10 +461,23 @@ function lcsLength(a: readonly string[], b: readonly string[]): number {
   return row[b.length] as number;
 }
 
+/**
+ * Closures and retimes affect a route when M2 reports one. A cancellation
+ * affects a route when its order is a stop the vehicle has not passed yet.
+ */
 function isAffecting(event: OperationalEvent, snapshot: ReturnType<SimulationEngine["getRouteProgressSnapshot"]>): boolean {
+  const input = { routes: snapshot.routes, vehicleStates: snapshot.vehicleStates };
+  if (event.type === "order_cancelled") {
+    const result = identifyAffectedEntities(event, input);
+    return (
+      result.ok &&
+      result.kind === "order_cancelled" &&
+      (result.assignment?.stop === "committed" || result.assignment?.stop === "modifiable")
+    );
+  }
   if (event.type !== "road_closed" && event.type !== "travel_time_changed") {
     return false;
   }
-  const result = identifyAffectedEntities(event, { routes: snapshot.routes, vehicleStates: snapshot.vehicleStates });
+  const result = identifyAffectedEntities(event, input);
   return result.ok && result.affectedRoutes.length > 0;
 }
