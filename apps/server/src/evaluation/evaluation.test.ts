@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { runBenchmark, stat, toCsv, toMarkdown, CSV_COLUMNS } from "./benchmark.js";
+import { percentile, runBenchmark, stat, toCsv, toMarkdown, CSV_COLUMNS } from "./benchmark.js";
 import { generateInstance } from "./instance.js";
 import { buildScenario, runBaseline, SCENARIOS } from "./scenarios.js";
 import { churnBetween, nearestNeighbourRoutes, runStrategy, STRATEGIES } from "./strategies.js";
@@ -102,6 +102,7 @@ describe("runStrategy", () => {
     ...m,
     latencyMeanMs: 0,
     latencyMaxMs: 0,
+    latenciesMs: [],
   });
 
   it("never violates a fleet invariant, in any scenario or strategy", () => {
@@ -194,6 +195,33 @@ describe("benchmark report", () => {
     expect(md).toContain("## Tier A");
     expect(md).toContain("### S2_closure");
     expect(md).toContain("| fleetsync |");
+  });
+
+  it("computes nearest-rank percentiles", () => {
+    expect(percentile([5, 1, 3, 2, 4], 50)).toBe(3);
+    expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95)).toBe(10);
+    expect(percentile([7], 95)).toBe(7);
+  });
+
+  it("disruption metrics: committed progress always kept, no reassignment, bounded rates", () => {
+    for (const seed of [1, 2, 3]) {
+      const instance = generateInstance("A", seed);
+      const baseline = runBaseline(instance);
+      for (const scenario of SCENARIOS) {
+        const events = buildScenario(scenario, instance, baseline);
+        for (const strategy of STRATEGIES) {
+          const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+          expect(m.committedPreserved).toBe(m.committedChecked);
+          expect(m.reassignedOrders).toBe(0);
+          expect(m.modifiedRoutes).toBeLessThanOrEqual(m.activeRoutes);
+          expect(m.invertedPairs).toBeLessThanOrEqual(m.comparablePairs);
+          expect(m.latenciesMs).toHaveLength(events.length);
+          if (strategy === "naive" || strategy === "static_only") {
+            expect(m.modifiedRoutes + m.invertedPairs).toBe(0);
+          }
+        }
+      }
+    }
   });
 
   it("computes mean and sample SD", () => {

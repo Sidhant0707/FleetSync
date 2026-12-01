@@ -78,6 +78,8 @@ export const CSV_COLUMNS = [
   "blockedVehicles", "completed", "makespan", "baselineMakespan", "totalTravelTime",
   "vehiclesUsed", "events", "affectingEvents", "latencyMeanMs", "latencyMaxMs",
   "routeChanges", "stopChurn", "fallbackEvents", "invariantViolations", "benchmarkCost",
+  "modifiedRoutes", "activeRoutes", "invertedPairs", "comparablePairs",
+  "reassignedOrders", "comparableOrders", "committedPreserved", "committedChecked",
 ] as const;
 
 export function toCsv(rows: readonly BenchmarkRow[]): string {
@@ -99,6 +101,13 @@ interface Stat {
   readonly mean: number;
   readonly sd: number;
   readonly n: number;
+}
+
+/** Nearest-rank percentile. */
+export function percentile(values: readonly number[], p: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.max(1, Math.ceil((p / 100) * sorted.length));
+  return sorted[rank - 1] as number;
 }
 
 export function stat(values: readonly number[]): Stat {
@@ -144,6 +153,22 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
         });
         out.push(
           `| ${strategy} | ${fmt(stat(runs.map((r) => (100 * r.delivered) / r.totalOrders)))} | ${fmt(stat(runs.map((r) => r.unreachable)), 2)} | ${fmt(stat(runs.map((r) => r.blockedVehicles)), 2)} | ${fmt(stat(runs.map((r) => r.totalTravelTime)))} | ${overhead.length === 0 ? "N/A" : `${fmt(stat(overhead))} (n=${String(overhead.length)})`} | ${fmt(stat(runs.map((r) => r.latencyMeanMs)), 2)} | ${fmt(stat(runs.map((r) => r.latencyMaxMs)), 2)} | ${fmt(stat(runs.map((r) => r.routeChanges)))} | ${fmt(stat(runs.map((r) => r.stopChurn)))} | ${fmt(stat(runs.map((r) => r.fallbackEvents)), 2)} | ${String(runs.reduce((a, r) => a + r.invariantViolations, 0))} | ${fmt(stat(runs.map((r) => r.benchmarkCost)))} |`,
+        );
+      }
+
+      out.push(
+        "",
+        "| Strategy | Latency p50 ms | Latency p95 ms | Modified-route rate % | Route sequence disruption % | Customer reassignment % | Committed-progress preservation % |",
+        "|---|---|---|---|---|---|---|",
+      );
+      for (const strategy of config.strategies) {
+        const runs = cell.filter((r) => r.strategy === strategy);
+        if (runs.length === 0) continue;
+        const lat = runs.flatMap((r) => r.latenciesMs);
+        const ratio = (a: number, b: number): string => (b === 0 ? "N/A" : ((100 * a) / b).toFixed(2));
+        const sum = (f: (r: BenchmarkRow) => number): number => runs.reduce((a, r) => a + f(r), 0);
+        out.push(
+          `| ${strategy} | ${lat.length === 0 ? "N/A" : percentile(lat, 50).toFixed(3)} | ${lat.length === 0 ? "N/A" : percentile(lat, 95).toFixed(3)} | ${ratio(sum((r) => r.modifiedRoutes), sum((r) => r.activeRoutes))} | ${ratio(sum((r) => r.invertedPairs), sum((r) => r.comparablePairs))} | ${ratio(sum((r) => r.reassignedOrders), sum((r) => r.comparableOrders))} | ${ratio(sum((r) => r.committedPreserved), sum((r) => r.committedChecked))} |`,
         );
       }
 

@@ -58,6 +58,26 @@ export interface RunMetrics {
   readonly fallbackEvents: number;
   /** Invariant violations seen after any event or at the end (must be 0). */
   readonly invariantViolations: number;
+  /** Per-event handling latencies (ms), for pooled percentiles. */
+  readonly latenciesMs: readonly number[];
+  /**
+   * Modified-route rate: over events, vehicles with an active route whose
+   * committed route changed, divided by vehicles with an active route.
+   */
+  readonly modifiedRoutes: number;
+  readonly activeRoutes: number;
+  /**
+   * Route sequence disruption: pairs of remaining stops kept on the same
+   * vehicle whose relative order flipped, out of all such pairs.
+   */
+  readonly invertedPairs: number;
+  readonly comparablePairs: number;
+  /** Customer reassignment: remaining orders whose vehicle changed. */
+  readonly reassignedOrders: number;
+  readonly comparableOrders: number;
+  /** Committed-progress preservation: committed items kept / checked. */
+  readonly committedPreserved: number;
+  readonly committedChecked: number;
 }
 
 export interface RunOptions {
@@ -94,6 +114,14 @@ export function runStrategy(
   const coldHeld = new Map<string, string>();
 
   const latencies: number[] = [];
+  let modifiedRoutes = 0;
+  let activeRoutes = 0;
+  let invertedPairs = 0;
+  let comparablePairs = 0;
+  let reassignedOrders = 0;
+  let comparableOrders = 0;
+  let committedPreserved = 0;
+  let committedChecked = 0;
   let stopChurn = 0;
   let fallbackEvents = 0;
   let affectingEvents = 0;
@@ -145,7 +173,59 @@ export function runStrategy(
     if (isAffecting(event, snapshot)) {
       affectingEvents += 1;
     }
-    stopChurn += churnBetween(before, remainingSequences(engine));
+    const after = remainingSequences(engine);
+    stopChurn += churnBetween(before, after);
+
+    const afterSnapshot = engine.getRouteProgressSnapshot();
+    snapshot.routes.forEach((route, index) => {
+      const state = snapshot.vehicleStates[index];
+      if (state === undefined || state.phase === "completed") return;
+      activeRoutes += 1;
+      const next = afterSnapshot.routes.find((r) => r.vehicleId === route.vehicleId);
+      if (next !== undefined && next.version !== route.version) modifiedRoutes += 1;
+    });
+
+    const owner = (m: Map<string, string[]>): Map<string, string> =>
+      new Map([...m].flatMap(([v, ids]) => ids.map((id) => [id, v] as const)));
+    const ownerBefore = owner(before);
+    const ownerAfter = owner(after);
+    for (const [orderId, vehicleId] of ownerBefore) {
+      const now = ownerAfter.get(orderId);
+      if (now !== undefined) {
+        comparableOrders += 1;
+        if (now !== vehicleId) reassignedOrders += 1;
+      }
+    }
+    for (const [vehicleId, old] of before) {
+      const next = after.get(vehicleId) ?? [];
+      const common = old.filter((id) => next.includes(id));
+      for (let i = 0; i < common.length; i++) {
+        for (let j = i + 1; j < common.length; j++) {
+          comparablePairs += 1;
+          if (next.indexOf(common[i] as string) > next.indexOf(common[j] as string)) invertedPairs += 1;
+        }
+      }
+    }
+
+    snapshot.vehicleStates.forEach((state) => {
+      const now = afterSnapshot.vehicleStates.find((s) => s.vehicleId === state.vehicleId);
+      const items: [readonly string[], readonly string[] | undefined][] = [
+        [state.completedEdgeIds, now?.completedEdgeIds],
+        [state.servedOrderIds, now?.servedOrderIds],
+      ];
+      for (const [old, next] of items) {
+        old.forEach((id, k) => {
+          committedChecked += 1;
+          if (next?.[k] === id) committedPreserved += 1;
+        });
+      }
+      if (state.currentEdgeId !== null) {
+        committedChecked += 1;
+        if (now?.currentEdgeId === state.currentEdgeId && now.edgeDuration === state.edgeDuration) {
+          committedPreserved += 1;
+        }
+      }
+    });
     check();
   }
 
@@ -174,6 +254,15 @@ export function runStrategy(
     stopChurn,
     fallbackEvents,
     invariantViolations,
+    latenciesMs: Object.freeze(latencies),
+    modifiedRoutes,
+    activeRoutes,
+    invertedPairs,
+    comparablePairs,
+    reassignedOrders,
+    comparableOrders,
+    committedPreserved,
+    committedChecked,
   });
 }
 
