@@ -152,9 +152,13 @@ export type RepairReport =
       readonly simulationEvents: readonly SimulationEvent[];
     }
   | {
-      /** order_created: registered by M3, insertion deferred. */
+      /**
+       * order_created: registered by M3, insertion deferred.
+       * order_cancelled: marked cancelled by the processor; removing or
+       * skipping the stop is not wired into the orchestrator yet (M7.4).
+       */
       readonly status: "skipped";
-      readonly reason: "ORDER_INSERTION_DEFERRED";
+      readonly reason: "ORDER_INSERTION_DEFERRED" | "CANCELLATION_REPAIR_DEFERRED";
     }
   | {
       readonly status: "failed";
@@ -214,6 +218,13 @@ export class OperationalEventOrchestrator {
       return freezeResult(processing, {
         status: "skipped",
         reason: "ORDER_INSERTION_DEFERRED",
+      });
+    }
+
+    if (event.type === "order_cancelled") {
+      return freezeResult(processing, {
+        status: "skipped",
+        reason: "CANCELLATION_REPAIR_DEFERRED",
       });
     }
 

@@ -157,6 +157,12 @@ export type OperationalEventRejectionReason =
   | "INVALID_DEMAND"
   | "WINDOW_NOT_SUPPORTED"
   | "ORDER_ALREADY_DELIVERED"
+  /**
+   * Cancelling an order whose stop the vehicle is servicing right now. Not
+   * produced by validateOperationalEvent, which sees no vehicle state; the
+   * event processor checks it against the engine snapshot (M7.2).
+   */
+  | "ORDER_IN_SERVICE"
   | "UNKNOWN_VEHICLE";
 
 export type OperationalEventValidationResult =

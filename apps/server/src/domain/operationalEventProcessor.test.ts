@@ -638,21 +638,9 @@ describe("OperationalEventProcessor skips no-op events", () => {
 // ---------------------------------------------------------------------------
 
 describe("OperationalEventProcessor boundaries", () => {
-  it("defers the two event types identification does not support, changing nothing", () => {
+  it("defers vehicle_broken_down, which identification does not support, changing nothing", () => {
     const { processor, engine } = harness();
 
-    expect(
-      processor.process({
-        type: "order_cancelled",
-        id: "e1",
-        effectiveTime: 4,
-        orderId: "A",
-      }),
-    ).toMatchObject({
-      status: "deferred",
-      eventType: "order_cancelled",
-      simulationEvents: [],
-    });
     expect(
       processor.process({
         type: "vehicle_broken_down",
@@ -822,16 +810,15 @@ describe("OperationalEventProcessor order status (M7.0)", () => {
     });
     expect(engine.getState().simTime).toBe(6);
     // The rejected event did not consume its ID.
-    expect(processor.process(cancel("e2", 6, "B"))).toMatchObject({ status: "deferred" });
+    expect(processor.process(cancel("e2", 6, "B"))).toMatchObject({ status: "applied" });
   });
 
-  it("still defers cancelling an order that has not been served yet", () => {
+  it("applies cancelling an order that has not been served yet (M7.2)", () => {
     const { processor } = harness();
     applied(processor.process(retimed("e1", 6, "B-D", 2)));
 
     expect(processor.process(cancel("e2", 6, "B"))).toMatchObject({
-      status: "deferred",
-      eventType: "order_cancelled",
+      status: "applied",
     });
   });
 

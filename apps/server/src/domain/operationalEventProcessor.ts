@@ -38,8 +38,8 @@ import type { Order, Vehicle } from "./types.js";
  *      only move an order towards `delivered`, so the gate can pass an event
  *      that step 4 then rejects (for example cancelling an order the vehicle
  *      serves before the event time); that rejection is reported like any
- *      other and changes nothing but simulation time. Events of the two types
- *      Milestone 2 does not support are returned as `deferred` here too.
+ *      other and changes nothing but simulation time. `vehicle_broken_down`,
+ *      which Milestone 2 does not support yet, is returned as `deferred` here.
  *   1. Advance the engine to the event's effective time (`advanceTo`).
  *   2. Every transition due at that instant is settled. The engine settles
  *      after each step it takes, so this needs no extra call; the state is at
@@ -90,8 +90,13 @@ import type { Order, Vehicle } from "./types.js";
  * The processor owns the operational registry the validator needs: orders,
  * vehicles and the IDs of processed events. `order_created` adds a `pending`
  * order to that registry only; the engine is not given the order and no route
- * is changed. Rejected, deferred and time-not-reached events do not consume
- * their event ID.
+ * is changed. `order_cancelled` (M7.2) marks the order `cancelled` in the
+ * registry only: the processor does not touch any route, so an assigned order
+ * is still on its vehicle's route afterwards. Removing it, or skipping its
+ * service, is the orchestrator's job (M7.4). Cancelling an order whose stop
+ * the vehicle is servicing at the instant is rejected as ORDER_IN_SERVICE
+ * (checked at the gate and again at step 4 against the snapshot). Rejected,
+ * deferred and time-not-reached events do not consume their event ID.
  *
  * Order status (M7.0)
  * -------------------
@@ -114,9 +119,7 @@ export interface OperationalEventProcessorOptions {
   readonly vehicles: readonly Vehicle[];
 }
 
-export type DeferredOperationalEventType =
-  | "order_cancelled"
-  | "vehicle_broken_down";
+export type DeferredOperationalEventType = "vehicle_broken_down";
 
 export type TimeNotReachedReason =
   | "SIMULATION_COMPLETED_BEFORE_EVENT"
@@ -234,7 +237,7 @@ export class OperationalEventProcessor {
       return rejected(event.id, gate, []);
     }
 
-    if (event.type === "order_cancelled" || event.type === "vehicle_broken_down") {
+    if (event.type === "vehicle_broken_down") {
       return Object.freeze({
         status: "deferred",
         eventId: event.id,
@@ -303,6 +306,16 @@ export class OperationalEventProcessor {
           }),
         );
         break;
+      case "order_cancelled": {
+        const order = this.#orders.get(event.orderId);
+        if (order !== undefined) {
+          this.#orders.set(
+            event.orderId,
+            Object.freeze({ ...order, status: "cancelled" }),
+          );
+        }
+        break;
+      }
     }
 
     // Step 5: identify on the captured committed routes, never re-expanded.
@@ -337,7 +350,21 @@ export class OperationalEventProcessor {
       seenEventIds: this.#seenEventIds,
     };
 
-    return validateOperationalEvent(event, context);
+    const result = validateOperationalEvent(event, context);
+    if (
+      result.ok &&
+      !result.noOp &&
+      event.type === "order_cancelled" &&
+      isInService(event.orderId, snapshot)
+    ) {
+      return Object.freeze({
+        ok: false,
+        reason: "ORDER_IN_SERVICE",
+        detail: `Event ${event.id} cannot cancel order ${event.orderId}: its stop is being serviced`,
+      });
+    }
+
+    return result;
   }
 
   /** The registry with statuses derived from `snapshot`, in registration order. */
@@ -350,6 +377,21 @@ export class OperationalEventProcessor {
 }
 
 const NO_SIMULATION_EVENTS: readonly SimulationEvent[] = Object.freeze([]);
+
+/**
+ * True when a vehicle is servicing the order right now. While servicing, the
+ * vehicle's legIndex names the leg it just completed, whose arrival order is
+ * the one being serviced (the same rule the engine and M2 use).
+ */
+function isInService(orderId: string, snapshot: RouteProgressSnapshot): boolean {
+  return snapshot.vehicleStates.some((state, index) => {
+    if (state.phase !== "servicing") {
+      return false;
+    }
+    const route = snapshot.routes[index];
+    return route?.legs[state.legIndex]?.arrivalOrderId === orderId;
+  });
+}
 
 function rejected(
   eventId: string,
