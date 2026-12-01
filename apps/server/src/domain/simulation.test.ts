@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { resolveRouteCommitment } from "./affectedEntities.js";
 import { RoadGraph } from "./RoadGraph.js";
 import { expandRoute } from "./routeExpansion.js";
 import { SimulationEngine } from "./simulation.js";
-import type { SimulationEngineOptions } from "./simulation.js";
+import type {
+  RouteReplacementRequest,
+  SimulationEngineOptions,
+  VehicleSimulationState,
+} from "./simulation.js";
+import type { ExpandedRoute } from "./routeExpansion.js";
 import type { SimulationEvent } from "./simulationEvents.js";
 import type { Depot, Order, Route, RouteStop, Vehicle } from "./types.js";
 
@@ -969,5 +975,1134 @@ describe("SimulationEngine.advanceTo", () => {
     // Repeating the request is stable and does not throw.
     expect(engine.advanceTo(10)).toEqual([]);
     expect(engine.getState().simTime).toBe(5);
+  });
+});
+
+describe("SimulationEngine closedEdgePolicy", () => {
+  function blockSetup(
+    overrides: Partial<SimulationEngineOptions> = {},
+  ): SimulationEngineOptions {
+    return twoStopSetup({ closedEdgePolicy: "block", ...overrides });
+  }
+
+  /** Every vehicle's state must still be a valid commitment for its route. */
+  function expectConsistent(engine: SimulationEngine): void {
+    const snapshot = engine.getRouteProgressSnapshot();
+    snapshot.routes.forEach((route, index) => {
+      const state = snapshot.vehicleStates[index];
+      if (state === undefined) {
+        throw new Error("missing vehicle state");
+      }
+      const result = resolveRouteCommitment(route, state);
+      if (!result.ok) {
+        throw new Error(result.detail);
+      }
+    });
+  }
+
+  function enteredEdges(engine: SimulationEngine): readonly string[] {
+    return engine
+      .getEvents()
+      .flatMap((event) =>
+        event.type === "vehicle.edge_entered" ? [event.edgeId] : [],
+      );
+  }
+
+  /** D-A, A-B, B-D with B-D closed after construction, blocked at B at t=7. */
+  function blockedAtB(): {
+    engine: SimulationEngine;
+    graph: RoadGraph;
+    options: SimulationEngineOptions;
+  } {
+    const options = blockSetup();
+    const engine = new SimulationEngine(options);
+    engine.start();
+    options.graph.closeEdge("B-D");
+    engine.advanceTo(7);
+    return { engine, graph: options.graph, options };
+  }
+
+  describe("policy option", () => {
+    it("defaults to stall and accepts block", () => {
+      expect(new SimulationEngine(twoStopSetup()).closedEdgePolicy).toBe(
+        "stall",
+      );
+      expect(new SimulationEngine(blockSetup()).closedEdgePolicy).toBe(
+        "block",
+      );
+    });
+
+    it("rejects an unknown policy", () => {
+      expect(
+        () =>
+          new SimulationEngine(
+            twoStopSetup({
+              closedEdgePolicy: "skip" as unknown as "block",
+            }),
+          ),
+      ).toThrow(/Invalid closed-edge policy/);
+    });
+  });
+
+  describe("block mode gate", () => {
+    it("refuses a closed edge at a leg start and holds the vehicle at the node", () => {
+      const { engine } = blockedAtB();
+
+      const types = engine
+        .getEvents()
+        .filter((event) => event.simTime === 7)
+        .map((event) => event.type);
+      expect(types).toEqual([
+        "vehicle.edge_completed",
+        "order.served",
+        "vehicle.departed",
+        "vehicle.blocked",
+      ]);
+
+      const blocked = engine.getEvents().at(-1);
+      expect(blocked).toMatchObject({
+        type: "vehicle.blocked",
+        simTime: 7,
+        vehicleId: "v1",
+        routeId: "route-v1",
+        legIndex: 2,
+        edgeIndexInLeg: 0,
+        edgeId: "B-D",
+        nodeId: "B",
+      });
+
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "blocked",
+        currentNodeId: "B",
+        currentEdgeId: null,
+        edgeDuration: null,
+        edgeElapsed: 0,
+        legIndex: 2,
+        edgeIndexInLeg: 0,
+        completedEdgeIds: ["D-A", "A-B"],
+        completedLegIndexes: [0, 1],
+        servedOrderIds: ["A", "B"],
+        completedAtSimTime: null,
+      });
+
+      // Never entered: no edge_entered for B-D at all.
+      expect(enteredEdges(engine)).toEqual(["D-A", "A-B"]);
+      expectConsistent(engine);
+    });
+
+    it("is resolved by M2 as nothing in flight, the refused edge modifiable", () => {
+      const { engine } = blockedAtB();
+      const snapshot = engine.getRouteProgressSnapshot();
+      const route = snapshot.routes[0];
+      const state = snapshot.vehicleStates[0];
+      if (route === undefined || state === undefined) {
+        throw new Error("missing snapshot entry");
+      }
+
+      expect(resolveRouteCommitment(route, state)).toEqual({
+        ok: true,
+        commitment: {
+          routeId: "route-v1",
+          vehicleId: "v1",
+          routeVersion: 1,
+          phase: "blocked",
+          inFlight: null,
+          modifiableFrom: { legIndex: 2, edgeIndexInLeg: 0 },
+        },
+      });
+    });
+
+    it("refuses the very first edge at start and holds the vehicle at the depot", () => {
+      const options = blockSetup();
+      const engine = new SimulationEngine(options);
+      options.graph.closeEdge("D-A");
+
+      expect(summarize(engine.start())).toEqual([
+        [0, 0, "simulation.started"],
+        [1, 0, "vehicle.departed"],
+        [2, 0, "vehicle.blocked"],
+      ]);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "blocked",
+        currentNodeId: "D",
+        legIndex: 0,
+        edgeIndexInLeg: 0,
+        departedAtSimTime: 0,
+        completedEdgeIds: [],
+      });
+      expectConsistent(engine);
+    });
+
+    it("refuses a closed edge in the middle of a multi-edge leg", () => {
+      // Serving B only, D-B removed: leg 0 is D-A, A-B; leg 1 is B-A, A-D.
+      const graph = new RoadGraph();
+      ["D", "A", "B"].forEach((id) => addNode(graph, id));
+      addEdge(graph, "D", "A", 5);
+      addEdge(graph, "A", "D", 5);
+      addEdge(graph, "A", "B", 2);
+      addEdge(graph, "B", "A", 2);
+
+      const engine = new SimulationEngine({
+        graph,
+        depot: createDepot(),
+        routes: [createRoute("v1", "B")],
+        orders: [createOrder("B", "B")],
+        vehicles: [createVehicle("v1")],
+        closedEdgePolicy: "block",
+      });
+      engine.start();
+      graph.closeEdge("A-B");
+
+      expect(engine.advanceTo(5).map((event) => event.type)).toEqual([
+        "vehicle.edge_completed",
+        "vehicle.blocked",
+      ]);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "blocked",
+        currentNodeId: "A",
+        legIndex: 0,
+        edgeIndexInLeg: 1,
+        completedEdgeIds: ["D-A"],
+        completedLegIndexes: [],
+        servedOrderIds: [],
+      });
+      expectConsistent(engine);
+
+      // Reopen and resume mid-leg.
+      graph.reopenEdge("A-B");
+      engine.retryBlockedVehicles();
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 14,
+      });
+      expect(engine.getState().vehicles[0]?.completedEdgeIds).toEqual([
+        "D-A",
+        "A-B",
+        "B-A",
+        "A-D",
+      ]);
+    });
+
+    it("never re-checks or interrupts an edge that was already entered", () => {
+      const options = blockSetup();
+      const engine = new SimulationEngine(options);
+      engine.start();
+      engine.advanceTo(5); // A served, A-B entered at t=5
+
+      options.graph.closeEdge("A-B");
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "A-B",
+        edgeDuration: 2,
+      });
+
+      engine.advanceTo(6);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "A-B",
+        edgeDuration: 2,
+        edgeElapsed: 1,
+      });
+
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 12,
+      });
+      expect(
+        engine.getEvents().some((event) => event.type === "vehicle.blocked"),
+      ).toBe(false);
+    });
+
+    it("leaves a retimed edge's locked duration untouched while in flight", () => {
+      const options = blockSetup();
+      const engine = new SimulationEngine(options);
+      engine.start();
+      engine.advanceTo(5);
+
+      options.graph.setTravelTimeMultiplier("A-B", 10);
+      engine.advanceTo(100);
+
+      expect(engine.getState().simTime).toBe(12);
+    });
+
+    it("lets the stall policy behave exactly as before", () => {
+      const options = twoStopSetup();
+      const engine = new SimulationEngine(options);
+      engine.start();
+      options.graph.closeEdge("B-D");
+
+      engine.advanceTo(30);
+
+      expect(engine.getState().simTime).toBe(7);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "B-D",
+        edgeDuration: Number.POSITIVE_INFINITY,
+      });
+      expect(
+        engine.getEvents().some((event) => event.type === "vehicle.blocked"),
+      ).toBe(false);
+    });
+  });
+
+  describe("time while blocked", () => {
+    it("advances to the target and never completes the simulation", () => {
+      const { engine } = blockedAtB();
+
+      expect(engine.advanceTo(20)).toEqual([]);
+      expect(engine.getState()).toMatchObject({
+        status: "running",
+        simTime: 20,
+        completedAtSimTime: null,
+      });
+
+      expect(engine.advanceBy(5)).toEqual([]);
+      expect(engine.getState().simTime).toBe(25);
+      expect(engine.getState().vehicles[0]?.phase).toBe("blocked");
+      expect(
+        engine.getEvents().some((event) => event.type === "simulation.completed"),
+      ).toBe(false);
+      expectConsistent(engine);
+    });
+
+    it("keeps other vehicles running and still reaches the target", () => {
+      const options = blockSetup({
+        routes: [createRoute("v1", "A", "B"), createRoute("v2", "C")],
+        orders: [
+          createOrder("A", "A"),
+          createOrder("B", "B"),
+          createOrder("C", "A"),
+        ],
+        vehicles: [createVehicle("v1"), createVehicle("v2")],
+      });
+      const engine = new SimulationEngine(options);
+      engine.start();
+      options.graph.closeEdge("B-D");
+
+      engine.advanceTo(30);
+
+      const [v1, v2] = engine.getState().vehicles;
+      expect(v1).toMatchObject({ phase: "blocked", currentNodeId: "B" });
+      expect(v2).toMatchObject({ phase: "completed", completedAtSimTime: 10 });
+      expect(engine.getState()).toMatchObject({
+        status: "running",
+        simTime: 30,
+      });
+      expectConsistent(engine);
+    });
+  });
+
+  describe("retryBlockedVehicles", () => {
+    it("resumes the original route once the edge is reopened", () => {
+      const { engine, graph } = blockedAtB();
+      engine.advanceTo(20);
+      graph.reopenEdge("B-D");
+
+      const events = engine.retryBlockedVehicles();
+
+      expect(summarize(events).map(([, time, type]) => [time, type])).toEqual([
+        [20, "vehicle.unblocked"],
+        [20, "vehicle.edge_entered"],
+      ]);
+      expect(events[0]).toMatchObject({
+        vehicleId: "v1",
+        legIndex: 2,
+        edgeIndexInLeg: 0,
+        edgeId: "B-D",
+        nodeId: "B",
+      });
+      expect(events[1]).toMatchObject({ edgeId: "B-D", edgeDuration: 5 });
+      expect(engine.getState().simTime).toBe(20);
+      expectConsistent(engine);
+
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 25,
+        completedAtSimTime: 25,
+      });
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        completedEdgeIds: ["D-A", "A-B", "B-D"],
+        servedOrderIds: ["A", "B"],
+      });
+      expectConsistent(engine);
+    });
+
+    it("locks the weight current at re-entry", () => {
+      const { engine, graph } = blockedAtB();
+      graph.reopenEdge("B-D");
+      graph.setTravelTimeMultiplier("B-D", 2);
+
+      const events = engine.retryBlockedVehicles();
+
+      expect(events[1]).toMatchObject({ edgeId: "B-D", edgeDuration: 10 });
+      engine.advanceTo(100);
+      expect(engine.getState().simTime).toBe(17);
+    });
+
+    it("is a no-op while the edge is still closed", () => {
+      const { engine } = blockedAtB();
+      const before = engine.getState();
+      const eventCount = engine.getEvents().length;
+
+      expect(engine.retryBlockedVehicles()).toEqual([]);
+      expect(engine.getState()).toEqual(before);
+      expect(engine.getEvents()).toHaveLength(eventCount);
+    });
+
+    it("is a no-op without blocked vehicles and rejects an unstarted engine", () => {
+      const engine = new SimulationEngine(blockSetup());
+      expect(() => engine.retryBlockedVehicles()).toThrow(
+        /before the simulation has started/,
+      );
+
+      engine.start();
+      const before = engine.getState();
+      expect(engine.retryBlockedVehicles()).toEqual([]);
+      expect(engine.getState()).toEqual(before);
+    });
+
+    it("retries in ascending vehicleId order and only those whose edge is open", () => {
+      // v1 serves A then B (blocked on B-D); v2 serves C at A (blocked on A-D).
+      const options = blockSetup({
+        routes: [createRoute("v2", "C"), createRoute("v1", "A", "B")],
+        orders: [
+          createOrder("A", "A"),
+          createOrder("B", "B"),
+          createOrder("C", "A"),
+        ],
+        vehicles: [createVehicle("v1"), createVehicle("v2")],
+      });
+      const engine = new SimulationEngine(options);
+      engine.start();
+      options.graph.closeEdge("B-D");
+      options.graph.closeEdge("A-D");
+      engine.advanceTo(10);
+
+      expect(engine.getState().vehicles.map((v) => v.phase)).toEqual([
+        "blocked",
+        "blocked",
+      ]);
+
+      options.graph.reopenEdge("A-D");
+      options.graph.reopenEdge("B-D");
+      const events = engine.retryBlockedVehicles();
+      expect(
+        events
+          .filter((event) => event.type === "vehicle.unblocked")
+          .map((event) => ("vehicleId" in event ? event.vehicleId : "")),
+      ).toEqual(["v1", "v2"]);
+
+      engine.advanceTo(100);
+      expect(engine.getState().status).toBe("completed");
+    });
+  });
+
+  describe("determinism", () => {
+    it("produces identical events and state for identical runs", () => {
+      function run(): unknown {
+        const { engine, graph } = blockedAtB();
+        engine.advanceTo(12);
+        graph.reopenEdge("B-D");
+        engine.retryBlockedVehicles();
+        engine.advanceTo(100);
+        return { events: engine.getEvents(), state: engine.getState() };
+      }
+
+      expect(run()).toEqual(run());
+    });
+  });
+});
+
+describe("SimulationEngine.replaceCommittedRoute", () => {
+  /** buildGraph() plus a B -> A (2) edge, so B can leave via A. */
+  function g2(): RoadGraph {
+    const graph = buildGraph();
+    addEdge(graph, "B", "A", 2);
+    return graph;
+  }
+
+  function setup(
+    overrides: Partial<SimulationEngineOptions> = {},
+  ): { engine: SimulationEngine; graph: RoadGraph } {
+    const graph = g2();
+    const engine = new SimulationEngine(
+      twoStopSetup({ graph, closedEdgePolicy: "block", ...overrides }),
+    );
+    engine.start();
+    return { engine, graph };
+  }
+
+  /** Copy of `route` with some legs' edges replaced; unfrozen on purpose. */
+  function withLegs(
+    route: ExpandedRoute,
+    legEdges: Readonly<Record<number, readonly string[]>>,
+    versionDelta = 1,
+  ): ExpandedRoute {
+    return {
+      ...route,
+      version: route.version + versionDelta,
+      legs: route.legs.map((leg) => ({
+        ...leg,
+        edgeIds: [...(legEdges[leg.legIndex] ?? leg.edgeIds)],
+      })),
+    };
+  }
+
+  function request(
+    engine: SimulationEngine,
+    legEdges: Readonly<Record<number, readonly string[]>>,
+    vehicleIndex = 0,
+  ): RouteReplacementRequest {
+    const snapshot = engine.getRouteProgressSnapshot();
+    const route = snapshot.routes[vehicleIndex];
+    const state = snapshot.vehicleStates[vehicleIndex];
+    if (route === undefined || state === undefined) {
+      throw new Error("missing snapshot entry");
+    }
+
+    return {
+      vehicleId: route.vehicleId,
+      expectedSimTime: snapshot.simTime,
+      expectedRoute: route,
+      expectedVehicleState: state,
+      newRoute: withLegs(route, legEdges),
+    };
+  }
+
+  function expectRejected(
+    engine: SimulationEngine,
+    req: RouteReplacementRequest,
+    reason: string,
+    detail?: RegExp,
+  ): void {
+    const before = engine.getRouteProgressSnapshot();
+    const eventCount = engine.getEvents().length;
+
+    const result = engine.replaceCommittedRoute(req);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe(reason);
+      if (detail !== undefined) {
+        expect(detail.test(result.detail)).toBe(true);
+      }
+    }
+
+    // Byte-identical engine: same route objects, same states, no events.
+    const after = engine.getRouteProgressSnapshot();
+    expect(after).toEqual(before);
+    after.routes.forEach((route, index) => {
+      expect(route === before.routes[index]).toBe(true);
+    });
+    expect(engine.getEvents()).toHaveLength(eventCount);
+  }
+
+  function expectConsistent(engine: SimulationEngine): void {
+    const snapshot = engine.getRouteProgressSnapshot();
+    snapshot.routes.forEach((route, index) => {
+      const state = snapshot.vehicleStates[index];
+      if (state === undefined) {
+        throw new Error("missing vehicle state");
+      }
+      const result = resolveRouteCommitment(route, state);
+      if (!result.ok) {
+        throw new Error(result.detail);
+      }
+    });
+  }
+
+  function isDeepFrozen(value: unknown): boolean {
+    if (typeof value !== "object" || value === null) {
+      return true;
+    }
+    return (
+      Object.isFrozen(value) &&
+      Object.values(value).every((child) => isDeepFrozen(child))
+    );
+  }
+
+  function enteredEdges(engine: SimulationEngine): readonly string[] {
+    return engine
+      .getEvents()
+      .flatMap((event) =>
+        event.type === "vehicle.edge_entered" ? [event.edgeId] : [],
+      );
+  }
+
+  describe("critical scenario: D -> A -> B -> D, B-D closed at t=5", () => {
+    it("repairs the future leg while A-B stays in flight with its locked duration", () => {
+      const { engine, graph } = setup();
+      engine.advanceTo(5);
+      graph.closeEdge("B-D");
+      const before = engine.getState().vehicles[0];
+
+      const result = engine.replaceCommittedRoute(
+        request(engine, { 2: ["B-A", "A-D"] }),
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        return;
+      }
+      expect(result.events).toEqual([]);
+      expect(result.route.version).toBe(2);
+      expect(result.route.legs.map((leg) => leg.edgeIds)).toEqual([
+        ["D-A"],
+        ["A-B"],
+        ["B-A", "A-D"],
+      ]);
+      expect(isDeepFrozen(result.route)).toBe(true);
+
+      // Same physical state; only the committed path version moved.
+      expect(engine.getState().vehicles[0]).toEqual({
+        ...before,
+        routeVersion: 2,
+      });
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "A-B",
+        edgeDuration: 2,
+        edgeElapsed: 0,
+        completedEdgeIds: ["D-A"],
+        servedOrderIds: ["A"],
+      });
+      expect(engine.getRouteProgressSnapshot().routes[0] === result.route).toBe(
+        true,
+      );
+      expectConsistent(engine);
+
+      engine.advanceTo(7);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        currentEdgeId: "B-A",
+        servedOrderIds: ["A", "B"],
+      });
+      expectConsistent(engine);
+
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 14,
+      });
+      expect(engine.getState().vehicles[0]?.completedEdgeIds).toEqual([
+        "D-A",
+        "A-B",
+        "B-A",
+        "A-D",
+      ]);
+      expect(enteredEdges(engine)).not.toContain("B-D");
+      expect(
+        engine.getEvents().some((event) => event.type === "vehicle.blocked"),
+      ).toBe(false);
+      expectConsistent(engine);
+    });
+
+    it("accepts a preserved prefix whose edges are now closed", () => {
+      const { engine, graph } = setup();
+      engine.advanceTo(5);
+      graph.closeEdge("D-A"); // completed
+      graph.closeEdge("A-B"); // in flight
+      graph.closeEdge("B-D"); // future
+
+      const result = engine.replaceCommittedRoute(
+        request(engine, { 2: ["B-A", "A-D"] }),
+      );
+
+      expect(result.ok).toBe(true);
+      // The in-flight traversal is not interrupted by its own closure.
+      engine.advanceTo(100);
+      expect(engine.getState().simTime).toBe(14);
+    });
+
+    it("repairs before the vehicle reaches the affected leg (closure at t=3)", () => {
+      const { engine, graph } = setup();
+      engine.advanceTo(3);
+      graph.closeEdge("A-B");
+
+      const result = engine.replaceCommittedRoute(
+        request(engine, { 1: ["A-D", "D-B"] }),
+      );
+
+      expect(result.ok).toBe(true);
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 20,
+      });
+      expect(engine.getState().vehicles[0]?.completedEdgeIds).toEqual([
+        "D-A",
+        "A-D",
+        "D-B",
+        "B-D",
+      ]);
+      expect(engine.getState().vehicles[0]?.servedOrderIds).toEqual(["A", "B"]);
+    });
+  });
+
+  describe("phase boundaries", () => {
+    it("keeps a mid-leg in-flight edge and re-paths only the rest of that leg", () => {
+      // Serving B only: leg 0 is D-A, A-B; an alternative A-X-B exists.
+      const graph = new RoadGraph();
+      ["D", "A", "B", "X"].forEach((id) => addNode(graph, id));
+      addEdge(graph, "D", "A", 5);
+      addEdge(graph, "A", "D", 5);
+      addEdge(graph, "A", "B", 2);
+      addEdge(graph, "B", "A", 2);
+      addEdge(graph, "A", "X", 1);
+      addEdge(graph, "X", "B", 2);
+
+      const engine = new SimulationEngine({
+        graph,
+        depot: createDepot(),
+        routes: [createRoute("v1", "B")],
+        orders: [createOrder("B", "B")],
+        vehicles: [createVehicle("v1")],
+        closedEdgePolicy: "block",
+      });
+      engine.start();
+      engine.advanceTo(2); // on D-A, position (0,0)
+      graph.closeEdge("A-B");
+
+      // Touching the in-flight edge is refused.
+      expectRejected(
+        engine,
+        request(engine, { 0: ["D-B"] }),
+        "INVALID_ROUTE",
+        /preserved edge 0/,
+      );
+
+      const result = engine.replaceCommittedRoute(
+        request(engine, { 0: ["D-A", "A-X", "X-B"] }),
+      );
+      expect(result.ok).toBe(true);
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        currentEdgeId: "D-A",
+        edgeElapsed: 2,
+        edgeDuration: 5,
+      });
+
+      engine.advanceTo(100);
+      expect(engine.getState().vehicles[0]?.completedEdgeIds).toEqual([
+        "D-A",
+        "A-X",
+        "X-B",
+        "B-A",
+        "A-D",
+      ]);
+      expect(engine.getState().simTime).toBe(15);
+    });
+
+    it("refuses to change the leg of the in-flight edge before the boundary", () => {
+      const { engine, graph } = setup();
+      engine.advanceTo(5); // A-B in flight, the only edge of leg 1
+      graph.closeEdge("B-D");
+
+      expectRejected(
+        engine,
+        request(engine, { 1: ["A-D", "D-B"], 2: ["B-A", "A-D"] }),
+        "INVALID_ROUTE",
+        /Leg 1/,
+      );
+    });
+
+    it("re-paths the next leg of a servicing vehicle and leaves service untouched", () => {
+      const { engine, graph } = setup({ serviceTimePerStop: 3 });
+      engine.advanceTo(6); // servicing A until t=8
+      graph.closeEdge("A-B");
+      const before = engine.getState().vehicles[0];
+      expect(before?.phase).toBe("servicing");
+
+      const result = engine.replaceCommittedRoute(
+        request(engine, { 1: ["A-D", "D-B"] }),
+      );
+
+      expect(result.ok).toBe(true);
+      expect(engine.getState().vehicles[0]).toEqual({
+        ...before,
+        routeVersion: 2,
+      });
+
+      engine.advanceTo(100);
+      // service 5-8, A-D 8-13, D-B 13-18, service 18-21, B-D 21-26
+      expect(engine.getState().simTime).toBe(26);
+      expect(engine.getState().deliveries.map((d) => d.deliveredAtSimTime)).toEqual(
+        [8, 21],
+      );
+    });
+
+    it("resumes a blocked vehicle at once along the new route", () => {
+      const graph = g2();
+      const engine = new SimulationEngine(
+        twoStopSetup({ graph, closedEdgePolicy: "block" }),
+      );
+      engine.start();
+      graph.closeEdge("B-D");
+      engine.advanceTo(7);
+      expect(engine.getState().vehicles[0]?.phase).toBe("blocked");
+
+      const result = engine.replaceCommittedRoute(
+        request(engine, { 2: ["B-A", "A-D"] }),
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        return;
+      }
+      expect(
+        result.events.map((event) => [event.simTime, event.type]),
+      ).toEqual([
+        [7, "vehicle.unblocked"],
+        [7, "vehicle.edge_entered"],
+      ]);
+      expect(result.events[1]).toMatchObject({ edgeId: "B-A", edgeDuration: 2 });
+      expect(engine.getState().vehicles[0]).toMatchObject({
+        phase: "traveling",
+        currentEdgeId: "B-A",
+        legIndex: 2,
+        edgeIndexInLeg: 0,
+      });
+      expectConsistent(engine);
+
+      engine.advanceTo(100);
+      expect(engine.getState()).toMatchObject({
+        status: "completed",
+        simTime: 14,
+      });
+    });
+  });
+
+  describe("structural validation", () => {
+    function atFive(): { engine: SimulationEngine; graph: RoadGraph } {
+      const fixture = setup();
+      fixture.engine.advanceTo(5);
+      fixture.graph.closeEdge("B-D");
+      return fixture;
+    }
+
+    it("rejects a closed edge in the modifiable suffix", () => {
+      const { engine, graph } = atFive();
+      graph.closeEdge("A-D");
+      expectRejected(
+        engine,
+        request(engine, { 2: ["B-A", "A-D"] }),
+        "INVALID_ROUTE",
+        /closed edge A-D/,
+      );
+    });
+
+    it("rejects an unknown, non-contiguous or wrongly ending suffix", () => {
+      const { engine } = atFive();
+      expectRejected(
+        engine,
+        request(engine, { 2: ["B-Z"] }),
+        "INVALID_ROUTE",
+        /unknown edge/,
+      );
+      expectRejected(
+        engine,
+        request(engine, { 2: ["A-D"] }),
+        "INVALID_ROUTE",
+        /not contiguous/,
+      );
+      expectRejected(
+        engine,
+        request(engine, { 2: ["B-A"] }),
+        "INVALID_ROUTE",
+        /ends at A/,
+      );
+    });
+
+    it("rejects a completed leg being changed", () => {
+      const { engine } = atFive();
+      expectRejected(
+        engine,
+        request(engine, { 0: ["D-B", "B-A"], 2: ["B-A", "A-D"] }),
+        "INVALID_ROUTE",
+        /Leg 0/,
+      );
+    });
+
+    it("rejects a same-length swap inside a committed leg", () => {
+      const { engine } = atFive();
+      // Leg 0 is completed; D-U has the same length but is a different edge.
+      expectRejected(
+        engine,
+        request(engine, { 0: ["D-U"], 2: ["B-A", "A-D"] }),
+        "INVALID_ROUTE",
+        /alters preserved edge 0/,
+      );
+      // Leg 1 holds the in-flight A-B; swapping it is refused the same way.
+      expectRejected(
+        engine,
+        request(engine, { 1: ["A-D"], 2: ["B-A", "A-D"] }),
+        "INVALID_ROUTE",
+        /alters preserved edge 0/,
+      );
+    });
+
+    it("rejects an unchanged path", () => {
+      const { engine, graph } = atFive();
+      graph.reopenEdge("B-D");
+      expectRejected(
+        engine,
+        request(engine, {}),
+        "INVALID_ROUTE",
+        /does not change/,
+      );
+    });
+
+    it("rejects any version other than old + 1", () => {
+      const { engine } = atFive();
+      for (const delta of [0, 2, -1]) {
+        const req = request(engine, {});
+        expectRejected(
+          engine,
+          {
+            ...req,
+            newRoute: withLegs(req.expectedRoute, { 2: ["B-A", "A-D"] }, delta),
+          },
+          "INVALID_ROUTE",
+          /version must be 2/,
+        );
+      }
+    });
+
+    it("rejects a changed stop sequence or identity", () => {
+      const { engine } = atFive();
+      const base = request(engine, { 2: ["B-A", "A-D"] });
+      const legs = base.newRoute.legs;
+
+      const variants: ExpandedRoute[] = [
+        { ...base.newRoute, routeId: "route-other" },
+        { ...base.newRoute, vehicleId: "v9" },
+        { ...base.newRoute, depotNodeId: "A" },
+        { ...base.newRoute, legs: legs.slice(0, 2) },
+        {
+          ...base.newRoute,
+          legs: legs.map((leg) =>
+            leg.legIndex === 1 ? { ...leg, arrivalOrderId: "A" } : leg,
+          ),
+        },
+        {
+          ...base.newRoute,
+          legs: legs.map((leg) =>
+            leg.legIndex === 2 ? { ...leg, toNodeId: "A" } : leg,
+          ),
+        },
+        {
+          ...base.newRoute,
+          legs: legs.map((leg) =>
+            leg.legIndex === 2 ? { ...leg, kind: "stop_to_stop" } : leg,
+          ),
+        },
+        {
+          ...base.newRoute,
+          legs: legs.map((leg) =>
+            leg.legIndex === 2 ? { ...leg, duration: Number.NaN } : leg,
+          ),
+        },
+      ];
+
+      for (const newRoute of variants) {
+        expectRejected(engine, { ...base, newRoute }, "INVALID_ROUTE");
+      }
+    });
+  });
+
+  describe("stale-snapshot guards", () => {
+    function atFive(): { engine: SimulationEngine; graph: RoadGraph } {
+      const fixture = setup();
+      fixture.engine.advanceTo(5);
+      fixture.graph.closeEdge("B-D");
+      return fixture;
+    }
+
+    it("rejects a different simulation time", () => {
+      const { engine } = atFive();
+      const req = request(engine, { 2: ["B-A", "A-D"] });
+      engine.advanceTo(6);
+      expectRejected(
+        engine,
+        { ...req, expectedVehicleState: engine.getState().vehicles[0] as VehicleSimulationState },
+        "STALE_SIM_TIME",
+      );
+    });
+
+    it("rejects a structurally equal copy of the route (identity, not shape)", () => {
+      const { engine } = atFive();
+      const req = request(engine, { 2: ["B-A", "A-D"] });
+      expectRejected(
+        engine,
+        { ...req, expectedRoute: { ...req.expectedRoute } },
+        "STALE_ROUTE",
+      );
+    });
+
+    it("rejects a second plan made from the pre-repair snapshot", () => {
+      const { engine } = atFive();
+      const first = request(engine, { 2: ["B-A", "A-D"] });
+      const second = request(engine, { 2: ["B-A", "A-D"] });
+
+      expect(engine.replaceCommittedRoute(first).ok).toBe(true);
+      expectRejected(engine, second, "STALE_ROUTE");
+      // The pre-repair state no longer matches the committed route in M2.
+      const route = engine.getRouteProgressSnapshot().routes[0];
+      if (route === undefined) {
+        throw new Error("missing route");
+      }
+      const stale = resolveRouteCommitment(route, first.expectedVehicleState);
+      expect(stale.ok).toBe(false);
+      if (!stale.ok) {
+        expect(stale.reason).toBe("ROUTE_STATE_MISMATCH");
+      }
+    });
+
+    const FIELD_CHANGES: readonly (readonly [
+      keyof VehicleSimulationState,
+      (state: VehicleSimulationState) => unknown,
+    ])[] = [
+      ["phase", () => "servicing"],
+      ["currentNodeId", () => "A"],
+      ["currentEdgeId", () => "B-D"],
+      ["edgeElapsed", (state) => state.edgeElapsed + 1],
+      ["edgeDuration", () => 3],
+      ["legIndex", (state) => state.legIndex + 1],
+      ["edgeIndexInLeg", (state) => state.edgeIndexInLeg + 1],
+      ["serviceElapsed", (state) => state.serviceElapsed + 1],
+      ["totalTravelTime", (state) => state.totalTravelTime + 1],
+      ["completedEdgeIds", (state) => [...state.completedEdgeIds, "A-B"]],
+      ["completedLegIndexes", (state) => [...state.completedLegIndexes, 1]],
+      ["servedOrderIds", (state) => [...state.servedOrderIds, "B"]],
+      ["routeVersion", (state) => state.routeVersion + 1],
+    ];
+
+    it.each(FIELD_CHANGES)(
+      "rejects a vehicle state that differs in %s",
+      (field, change) => {
+        const { engine } = atFive();
+        const req = request(engine, { 2: ["B-A", "A-D"] });
+        const expectedVehicleState = {
+          ...req.expectedVehicleState,
+          [field]: change(req.expectedVehicleState),
+        } as VehicleSimulationState;
+
+        expectRejected(
+          engine,
+          { ...req, expectedVehicleState },
+          "PROGRESS_MISMATCH",
+          new RegExp(`field ${field}$`),
+        );
+      },
+    );
+
+    it("rejects before start, after completion, and an unknown vehicle", () => {
+      const graph = g2();
+      const unstarted = new SimulationEngine(
+        twoStopSetup({ graph, closedEdgePolicy: "block" }),
+      );
+      const early = request(unstarted, { 2: ["B-A", "A-D"] });
+      expect(unstarted.replaceCommittedRoute(early)).toMatchObject({
+        ok: false,
+        reason: "NOT_RUNNING",
+      });
+
+      const { engine } = atFive();
+      expectRejected(
+        engine,
+        { ...request(engine, { 2: ["B-A", "A-D"] }), vehicleId: "v9" },
+        "UNKNOWN_VEHICLE",
+      );
+
+      engine.replaceCommittedRoute(request(engine, { 2: ["B-A", "A-D"] }));
+      engine.advanceTo(100);
+      expect(engine.getState().status).toBe("completed");
+      expect(
+        engine.replaceCommittedRoute(request(engine, { 2: ["B-A", "A-D"] })),
+      ).toMatchObject({ ok: false, reason: "NOT_RUNNING" });
+    });
+
+    it("rejects a vehicle that has completed while others still run", () => {
+      const graph = g2();
+      const engine = new SimulationEngine(
+        twoStopSetup({
+          graph,
+          closedEdgePolicy: "block",
+          routes: [createRoute("v1", "A", "B"), createRoute("v2", "C")],
+          orders: [
+            createOrder("A", "A"),
+            createOrder("B", "B"),
+            createOrder("C", "A"),
+          ],
+          vehicles: [createVehicle("v1"), createVehicle("v2")],
+        }),
+      );
+      engine.start();
+      engine.advanceTo(10);
+      expect(engine.getState().vehicles[1]?.phase).toBe("completed");
+
+      expectRejected(
+        engine,
+        request(engine, { 0: ["D-B", "B-A"] }, 1),
+        "VEHICLE_COMPLETED",
+      );
+    });
+  });
+
+  describe("isolation and determinism", () => {
+    it("stores its own frozen copy and leaves other vehicles untouched", () => {
+      const graph = g2();
+      const engine = new SimulationEngine(
+        twoStopSetup({
+          graph,
+          closedEdgePolicy: "block",
+          routes: [createRoute("v1", "A", "B"), createRoute("v2", "C")],
+          orders: [
+            createOrder("A", "A"),
+            createOrder("B", "B"),
+            createOrder("C", "A"),
+          ],
+          vehicles: [createVehicle("v1"), createVehicle("v2")],
+        }),
+      );
+      engine.start();
+      engine.advanceTo(5);
+      graph.closeEdge("B-D");
+      const before = engine.getRouteProgressSnapshot();
+
+      const req = request(engine, { 2: ["B-A", "A-D"] });
+      const result = engine.replaceCommittedRoute(req);
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        return;
+      }
+
+      expect(result.route === req.newRoute).toBe(false);
+      (req.newRoute.legs[2]?.edgeIds as string[]).push("D-U");
+      expect(engine.getRouteProgressSnapshot().routes[0]?.legs[2]?.edgeIds).toEqual([
+        "B-A",
+        "A-D",
+      ]);
+
+      const after = engine.getRouteProgressSnapshot();
+      expect(after.routes[1] === before.routes[1]).toBe(true);
+      expect(after.vehicleStates[1]).toEqual(before.vehicleStates[1]);
+    });
+
+    it("produces identical results for identical runs", () => {
+      function run(): unknown {
+        const { engine, graph } = setup();
+        engine.advanceTo(5);
+        graph.closeEdge("B-D");
+        const result = engine.replaceCommittedRoute(
+          request(engine, { 2: ["B-A", "A-D"] }),
+        );
+        engine.advanceTo(100);
+        return { result, events: engine.getEvents(), state: engine.getState() };
+      }
+
+      expect(run()).toEqual(run());
+    });
   });
 });

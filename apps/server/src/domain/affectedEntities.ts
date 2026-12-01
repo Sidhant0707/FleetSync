@@ -36,6 +36,7 @@ import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
  *   idle_at_depot   none                  every edge of the route
  *   traveling       the current edge      edges after the current edge
  *   servicing       none                  edges of legs after the current leg
+ *   blocked         none                  the refused edge and every later edge
  *   completed       none                  none
  *
  * While `servicing`, `legIndex` still names the leg just completed, so all of
@@ -262,6 +263,8 @@ export function resolveRouteCommitment(
       return resolveTraveling(route, state);
     case "servicing":
       return resolveServicing(route, state);
+    case "blocked":
+      return resolveBlocked(route, state);
     case "completed":
       return resolveCompleted(route, state);
     default:
@@ -474,6 +477,55 @@ function resolveServicing(
     null,
     firstEdgeFromLeg(route.legs, legIndex + 1),
   );
+}
+
+/**
+ * A blocked vehicle waits at a node in front of the edge at (legIndex,
+ * edgeIndexInLeg), which the engine refused to enter. Its history is exactly
+ * that of a vehicle traveling on that edge, but nothing is in flight and the
+ * refused edge itself is still modifiable.
+ */
+function resolveBlocked(
+  route: ExpandedRoute,
+  state: VehicleSimulationState,
+): RouteCommitmentResult {
+  const { legIndex, edgeIndexInLeg } = state;
+  const leg = legAt(route, legIndex);
+  if (leg === undefined) {
+    return inconsistent(
+      `Vehicle ${state.vehicleId} is blocked at legIndex ${String(legIndex)}, outside route ${route.routeId} (${String(route.legs.length)} legs)`,
+    );
+  }
+
+  if (
+    !Number.isInteger(edgeIndexInLeg) ||
+    edgeIndexInLeg < 0 ||
+    edgeIndexInLeg >= leg.edgeIds.length
+  ) {
+    return inconsistent(
+      `Vehicle ${state.vehicleId} is blocked at edgeIndexInLeg ${String(edgeIndexInLeg)}, outside leg ${String(legIndex)} (${String(leg.edgeIds.length)} edges)`,
+    );
+  }
+
+  if (state.currentEdgeId !== null) {
+    return inconsistent(
+      `Vehicle ${state.vehicleId} is blocked but reports currentEdgeId ${state.currentEdgeId}`,
+    );
+  }
+
+  const historyProblem = checkHistory(route, state, {
+    completedEdgeIds: [
+      ...edgesOfLegs(route.legs, legIndex),
+      ...leg.edgeIds.slice(0, edgeIndexInLeg),
+    ],
+    completedLegCount: legIndex,
+    servedLegCount: legIndex,
+  });
+  if (historyProblem !== null) {
+    return inconsistent(historyProblem);
+  }
+
+  return buildCommitment(route, state, null, { legIndex, edgeIndexInLeg });
 }
 
 function resolveCompleted(

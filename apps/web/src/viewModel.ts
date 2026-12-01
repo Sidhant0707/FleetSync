@@ -85,6 +85,7 @@ const PHASE_LABELS: Readonly<Record<string, string>> = {
   idle_at_depot: "Idle at depot",
   traveling: "Traveling",
   servicing: "Servicing",
+  blocked: "Blocked",
   completed: "Completed",
 };
 

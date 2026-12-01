@@ -592,6 +592,195 @@ const MEMBERSHIP: ReadonlyArray<
   ["completed", "eE", [], false],
 ];
 
+describe("resolveRouteCommitment: blocked vehicle", () => {
+  // A blocked vehicle waits at a node in front of a refused (closed) edge.
+  // Hand-written histories: identical to traveling on that edge, but nothing
+  // is in flight and currentEdgeId is null.
+  const BLOCKED = {
+    // at the depot, refused the very first edge
+    at_0_0: { phase: "blocked", currentNodeId: "n0" },
+    // mid-leg: eA done, refused eB
+    at_0_1: {
+      phase: "blocked",
+      currentNodeId: null,
+      legIndex: 0,
+      edgeIndexInLeg: 1,
+      completedEdgeIds: ["eA"],
+    },
+    // after serving o1, refused the first edge of leg 1
+    at_1_0: {
+      phase: "blocked",
+      currentNodeId: "n1",
+      legIndex: 1,
+      edgeIndexInLeg: 0,
+      completedEdgeIds: ["eA", "eB", "eC"],
+      completedLegIndexes: [0],
+      servedOrderIds: ["o1"],
+    },
+    // on the depot return, refused the repeated edge eA at (3,0)
+    at_3_0: {
+      phase: "blocked",
+      currentNodeId: "n3",
+      legIndex: 3,
+      edgeIndexInLeg: 0,
+      completedEdgeIds: ["eA", "eB", "eC", "eD"],
+      completedLegIndexes: [0, 1, 2],
+      servedOrderIds: ["o1", "o2", "o3"],
+    },
+    // on the depot return, mid-leg: refused eE
+    at_3_1: {
+      phase: "blocked",
+      currentNodeId: null,
+      legIndex: 3,
+      edgeIndexInLeg: 1,
+      completedEdgeIds: ["eA", "eB", "eC", "eD", "eA"],
+      completedLegIndexes: [0, 1, 2],
+      servedOrderIds: ["o1", "o2", "o3"],
+    },
+  } satisfies Record<string, StateOverrides>;
+
+  type BlockedName = keyof typeof BLOCKED;
+
+  function blocked(
+    name: BlockedName,
+    extra: StateOverrides = {},
+  ): VehicleSimulationState {
+    return makeState(R1, { ...BLOCKED[name], ...extra });
+  }
+
+  it.each([
+    ["at_0_0", pos(0, 0)],
+    ["at_0_1", pos(0, 1)],
+    ["at_1_0", pos(1, 0)],
+    ["at_3_0", pos(3, 0)],
+    ["at_3_1", pos(3, 1)],
+  ] as const)(
+    "%s: nothing in flight, the refused edge is the first modifiable position",
+    (name, refused) => {
+      const commitment = commitmentOf(R1, blocked(name));
+
+      expect(commitment).toEqual({
+        routeId: "route-z",
+        vehicleId: "v-a",
+        routeVersion: 1,
+        phase: "blocked",
+        inFlight: null,
+        modifiableFrom: refused,
+      });
+    },
+  );
+
+  it("rejects a blocked vehicle that reports a current edge", () => {
+    expectFailure(
+      resolveRouteCommitment(R1, blocked("at_0_1", { currentEdgeId: "eB" })),
+      "INCONSISTENT_PROGRESS",
+    );
+  });
+
+  it("rejects a blocked position that is not an edge of the route", () => {
+    // leg 2 has no edges, so (2,0) cannot be a refused edge
+    expectFailure(
+      resolveRouteCommitment(
+        R1,
+        blocked("at_3_0", {
+          legIndex: 2,
+          completedLegIndexes: [0, 1],
+          servedOrderIds: ["o1", "o2"],
+        }),
+      ),
+      "INCONSISTENT_PROGRESS",
+    );
+    expectFailure(
+      resolveRouteCommitment(R1, blocked("at_0_1", { edgeIndexInLeg: 3 })),
+      "INCONSISTENT_PROGRESS",
+    );
+    expectFailure(
+      resolveRouteCommitment(R1, blocked("at_0_1", { edgeIndexInLeg: -1 })),
+      "INCONSISTENT_PROGRESS",
+    );
+    expectFailure(
+      resolveRouteCommitment(R1, blocked("at_0_1", { edgeIndexInLeg: 0.5 })),
+      "INCONSISTENT_PROGRESS",
+    );
+    expectFailure(
+      resolveRouteCommitment(R1, blocked("at_3_0", { legIndex: 4 })),
+      "INCONSISTENT_PROGRESS",
+    );
+  });
+
+  it("rejects a blocked vehicle whose history does not match its position", () => {
+    // the refused edge must not appear as completed
+    expectFailure(
+      resolveRouteCommitment(
+        R1,
+        blocked("at_0_1", { completedEdgeIds: ["eA", "eB"] }),
+      ),
+      "INCONSISTENT_PROGRESS",
+    );
+    // the order before the refused leg must already be served
+    expectFailure(
+      resolveRouteCommitment(R1, blocked("at_1_0", { servedOrderIds: [] })),
+      "INCONSISTENT_PROGRESS",
+    );
+    expectFailure(
+      resolveRouteCommitment(
+        R1,
+        blocked("at_1_0", { completedLegIndexes: [0, 1] }),
+      ),
+      "INCONSISTENT_PROGRESS",
+    );
+  });
+
+  it("still applies the route identity checks", () => {
+    expectFailure(
+      resolveRouteCommitment(R1, blocked("at_1_0", { routeVersion: 2 })),
+      "ROUTE_STATE_MISMATCH",
+    );
+  });
+
+  it("road_closed on the refused edge affects the route, not in flight", () => {
+    const result = identifyAffectedEntities(closed("eD"), {
+      routes: [R1],
+      vehicleStates: [blocked("at_1_0")],
+    });
+
+    expect(affectedOf(result)).toEqual([
+      {
+        routeId: "route-z",
+        vehicleId: "v-a",
+        routeVersion: 1,
+        impact: "INVALIDATED",
+        occurrences: [pos(1, 0)],
+        inFlightOnEdge: false,
+      },
+    ]);
+  });
+
+  it("a repeated edge counts only from the refused position onwards", () => {
+    // eA is completed at (0,0) and refused at (3,0)
+    const result = identifyAffectedEntities(closed("eA"), {
+      routes: [R1],
+      vehicleStates: [blocked("at_3_0")],
+    });
+
+    expect(affectedOf(result)).toEqual([
+      expect.objectContaining({
+        occurrences: [pos(3, 0)],
+        inFlightOnEdge: false,
+      }),
+    ]);
+  });
+
+  it("closing an already completed edge does not affect a blocked route", () => {
+    const result = identifyAffectedEntities(closed("eB"), {
+      routes: [R1],
+      vehicleStates: [blocked("at_1_0")],
+    });
+
+    expect(affectedOf(result)).toEqual([]);
+  });
+});
+
 describe("road_closed", () => {
   it("invalidates a route only for edges in its modifiable suffix", () => {
     const actual = MEMBERSHIP.map(([name, edgeId]) => {

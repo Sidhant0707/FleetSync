@@ -1,5 +1,9 @@
 import type { RoadGraph } from "./RoadGraph.js";
 import type { Depot, Order, Route, Vehicle } from "./types.js";
+import {
+  resolveRouteCommitment,
+  type RouteEdgePosition,
+} from "./affectedEntities.js";
 import { checkPlanFeasibility } from "./planFeasibility.js";
 import { SimulationClock } from "./simulationClock.js";
 import {
@@ -15,10 +19,33 @@ import {
 
 export type SimulationStatus = "not_started" | "running" | "completed";
 
+/**
+ * What the engine does when a vehicle reaches an edge that is closed in the
+ * graph at the moment it would enter it.
+ *
+ *   stall  enter it anyway with its infinite weight locked as the duration.
+ *          The vehicle never arrives. This is the original Phase 2/M3
+ *          behaviour and stays the default.
+ *   block  refuse to enter it: the vehicle stays at its current node in the
+ *          "blocked" phase until the edge is reopened (retryBlockedVehicles)
+ *          or its route is repaired. Time keeps advancing while it waits.
+ *
+ * Only entry is gated. An edge that has already been entered is a commitment
+ * and is never re-checked or interrupted, whatever happens to it later.
+ */
+export type ClosedEdgePolicy = "stall" | "block";
+
 export type VehiclePhase =
   | "idle_at_depot"
   | "traveling"
   | "servicing"
+  /**
+   * Waiting at `currentNodeId` in front of the edge at (legIndex,
+   * edgeIndexInLeg), which the engine refused to enter because it is closed.
+   * Only reachable with closedEdgePolicy "block". The refused edge has not
+   * been entered, so it is not committed.
+   */
+  | "blocked"
   | "completed";
 
 export interface VehicleSimulationState {
@@ -103,11 +130,51 @@ export interface SimulationEngineOptions {
 
   /** Simulation-time units spent at each stop before the order is served. */
   readonly serviceTimePerStop?: number;
+
+  /** See ClosedEdgePolicy. Defaults to "stall". */
+  readonly closedEdgePolicy?: ClosedEdgePolicy;
 }
+
+/**
+ * A request to swap one vehicle's committed route for a repaired one. The
+ * `expected*` fields are what the caller planned against; the engine refuses
+ * the swap unless they still describe the engine exactly.
+ */
+export interface RouteReplacementRequest {
+  readonly vehicleId: string;
+  readonly expectedSimTime: number;
+  /** The engine's own route object from the snapshot (compared by identity). */
+  readonly expectedRoute: ExpandedRoute;
+  readonly expectedVehicleState: VehicleSimulationState;
+  readonly newRoute: ExpandedRoute;
+}
+
+export type RouteReplacementFailureReason =
+  | "NOT_RUNNING"
+  | "UNKNOWN_VEHICLE"
+  | "STALE_SIM_TIME"
+  | "STALE_ROUTE"
+  | "PROGRESS_MISMATCH"
+  | "VEHICLE_COMPLETED"
+  | "INVALID_ROUTE";
+
+export type RouteReplacementResult =
+  | {
+      readonly ok: true;
+      /** The engine's own frozen copy, now committed. */
+      readonly route: ExpandedRoute;
+      /** Events emitted while resuming a blocked vehicle; otherwise empty. */
+      readonly events: readonly SimulationEvent[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: RouteReplacementFailureReason;
+      readonly detail: string;
+    };
 
 interface VehicleRuntime {
   readonly vehicleId: string;
-  readonly expanded: ExpandedRoute;
+  expanded: ExpandedRoute;
   phase: VehiclePhase;
   currentNodeId: string | null;
   currentEdgeId: string | null;
@@ -141,10 +208,11 @@ export class SimulationEngine {
   readonly #graph: RoadGraph;
   readonly #depotNodeId: string;
   readonly #serviceTimePerStop: number;
+  readonly #closedEdgePolicy: ClosedEdgePolicy;
   readonly #clock: SimulationClock;
   readonly #log = new SimulationEventLog();
   readonly #runtimes: readonly VehicleRuntime[];
-  readonly #maxSteps: number;
+  #maxSteps: number;
   readonly #deliveries: OrderDeliveryRecord[] = [];
   #status: SimulationStatus = "not_started";
   #completedAtSimTime: number | null = null;
@@ -156,6 +224,15 @@ export class SimulationEngine {
         `Invalid service time per stop: ${String(serviceTimePerStop)}; expected a non-negative finite number`,
       );
     }
+
+    const closedEdgePolicy = options.closedEdgePolicy ?? "stall";
+    if (closedEdgePolicy !== "stall" && closedEdgePolicy !== "block") {
+      throw new Error(
+        `Invalid closed-edge policy: ${String(closedEdgePolicy)}; expected "stall" or "block"`,
+      );
+    }
+
+    this.#closedEdgePolicy = closedEdgePolicy;
 
     // SimulationClock validates the multiplier and owns its error message.
     this.#clock = new SimulationClock({
@@ -275,6 +352,124 @@ export class SimulationEngine {
   }
 
   /**
+   * Replaces one vehicle's committed route with a repaired one, atomically.
+   * Nothing changes unless every check passes, and a failure is returned as a
+   * structured result, never thrown.
+   *
+   * Staleness: the engine must be running at exactly `expectedSimTime`, still
+   * hold `expectedRoute` (same object), and the vehicle's current state must
+   * equal `expectedVehicleState` field by field, histories included.
+   *
+   * Structure (checked here independently of any planner):
+   *   - same route, vehicle and depot; version is exactly the old one + 1;
+   *   - same legs with the same kind, endpoints and arrival orders, so the
+   *     stop sequence is unchanged;
+   *   - the preserved prefix (every edge before the vehicle's first modifiable
+   *     position, which includes completed edges and the in-flight edge) is
+   *     identical. It is NOT checked against the current graph: an edge the
+   *     vehicle already traversed or is traversing may be closed now;
+   *   - every edge after the prefix exists, is open, and each leg forms a
+   *     contiguous path from its start (the prefix's last node) to its end;
+   *   - the path actually changes.
+   *
+   * On success the engine stores a deep-frozen copy. The vehicle is not moved
+   * and its in-flight edge, locked duration and elapsed time are untouched. A
+   * blocked vehicle resumes at once along the new route.
+   */
+  replaceCommittedRoute(
+    request: RouteReplacementRequest,
+  ): RouteReplacementResult {
+    if (this.#status !== "running") {
+      return replacementFailure(
+        "NOT_RUNNING",
+        `Routes can only be replaced while the simulation is running (status: ${this.#status})`,
+      );
+    }
+
+    const runtime = this.#runtimes.find(
+      (candidate) => candidate.vehicleId === request.vehicleId,
+    );
+    if (runtime === undefined) {
+      return replacementFailure(
+        "UNKNOWN_VEHICLE",
+        `No vehicle ${request.vehicleId} in this simulation`,
+      );
+    }
+
+    if (this.#clock.simTime !== request.expectedSimTime) {
+      return replacementFailure(
+        "STALE_SIM_TIME",
+        `Planned at simTime ${String(request.expectedSimTime)} but the engine is at ${String(this.#clock.simTime)}`,
+      );
+    }
+
+    if (runtime.expanded !== request.expectedRoute) {
+      return replacementFailure(
+        "STALE_ROUTE",
+        `Vehicle ${runtime.vehicleId} no longer holds the expected route object (committed version ${String(runtime.expanded.version)}, expected version ${String(request.expectedRoute.version)})`,
+      );
+    }
+
+    const current = this.#snapshotVehicle(runtime);
+    const mismatch = firstStateMismatch(current, request.expectedVehicleState);
+    if (mismatch !== null) {
+      return replacementFailure(
+        "PROGRESS_MISMATCH",
+        `Vehicle ${runtime.vehicleId} progress differs from the expected state in field ${mismatch}`,
+      );
+    }
+
+    if (runtime.phase === "completed") {
+      return replacementFailure(
+        "VEHICLE_COMPLETED",
+        `Vehicle ${runtime.vehicleId} has completed its route`,
+      );
+    }
+
+    const commitment = resolveRouteCommitment(runtime.expanded, current);
+    if (!commitment.ok) {
+      // The engine's own state always resolves; this guards an internal bug.
+      throw new Error(
+        `Engine state of vehicle ${runtime.vehicleId} does not resolve: ${commitment.detail}`,
+      );
+    }
+
+    const boundary = commitment.commitment.modifiableFrom;
+    if (boundary === null) {
+      return replacementFailure(
+        "INVALID_ROUTE",
+        `Vehicle ${runtime.vehicleId} has no modifiable edge left`,
+      );
+    }
+
+    const problem = checkReplacementRoute(
+      runtime.expanded,
+      request.newRoute,
+      boundary,
+      this.#graph,
+    );
+    if (problem !== null) {
+      return replacementFailure("INVALID_ROUTE", problem);
+    }
+
+    const committed = freezeExpandedRoute(request.newRoute);
+    runtime.expanded = committed;
+    this.#maxSteps = this.#transitionBudget();
+
+    const from = this.#log.size;
+    if (runtime.phase === "blocked") {
+      this.#resumeBlocked(runtime);
+      this.#settle();
+    }
+
+    return Object.freeze({
+      ok: true,
+      route: committed,
+      events: this.#log.since(from),
+    });
+  }
+
+  /**
    * Emits `simulation.started`, then departs every routed vehicle in ascending
    * vehicleId order. A vehicle whose route has no stops completes immediately.
    */
@@ -345,6 +540,12 @@ export class SimulationEngine {
 
       const nextTransition = this.#timeToNextTransition();
       if (!Number.isFinite(nextTransition)) {
+        // Nothing will ever happen on its own. A blocked vehicle waits for an
+        // outside change (a reopening), so time must still reach the caller's
+        // target. Otherwise the engine has stalled and the clock stops.
+        if (this.#hasBlockedVehicle()) {
+          this.#clock.advance(remaining);
+        }
         break;
       }
 
@@ -377,9 +578,11 @@ export class SimulationEngine {
    * the target when the simulation completes (`simTime` stays at the
    * makespan) or stalls (the next transition never arrives, for example a
    * vehicle that entered an edge with an infinite duration); callers detect
-   * both by comparing `simTime` with the target. A target equal to the current
-   * time emits nothing. A target before the current time is invalid, even
-   * after completion, because the request is absolute.
+   * both by comparing `simTime` with the target. With closedEdgePolicy
+   * "block" a blocked vehicle is not a stall: the clock still reaches the
+   * target. A target equal to the current time emits nothing. A target
+   * before the current time is invalid, even after completion, because the
+   * request is absolute.
    */
   advanceTo(targetTime: number): readonly SimulationEvent[] {
     if (this.#status === "not_started") {
@@ -409,6 +612,10 @@ export class SimulationEngine {
 
       const nextTransition = this.#timeToNextTransition();
       if (!Number.isFinite(nextTransition)) {
+        // See advanceBy: waiting blocked vehicles let time reach the target.
+        if (this.#hasBlockedVehicle()) {
+          this.#clock.advanceTo(targetTime);
+        }
         break;
       }
 
@@ -433,6 +640,47 @@ export class SimulationEngine {
         break;
       }
     }
+
+    return this.#log.since(from);
+  }
+
+  get closedEdgePolicy(): ClosedEdgePolicy {
+    return this.#closedEdgePolicy;
+  }
+
+  /**
+   * Re-attempts edge entry for every blocked vehicle at the current instant,
+   * in ascending vehicleId order, and returns the events emitted.
+   *
+   * A vehicle whose refused edge is open again emits `vehicle.unblocked` and
+   * enters it (`vehicle.edge_entered`), locking its current weight. A vehicle
+   * whose edge is still closed stays blocked and emits nothing. Simulation
+   * time does not move. Calling this with no blocked vehicle is a no-op.
+   */
+  retryBlockedVehicles(): readonly SimulationEvent[] {
+    if (this.#status === "not_started") {
+      throw new Error(
+        "Cannot retry blocked vehicles before the simulation has started",
+      );
+    }
+
+    const from = this.#log.size;
+
+    for (const runtime of this.#runtimes) {
+      if (runtime.phase !== "blocked") {
+        continue;
+      }
+
+      const leg = this.#requireLeg(runtime);
+      const edgeId = this.#requireEdgeId(runtime, leg);
+      if (this.#graph.getEdge(edgeId).status === "closed") {
+        continue;
+      }
+
+      this.#resumeBlocked(runtime);
+    }
+
+    this.#settle();
 
     return this.#log.since(from);
   }
@@ -464,10 +712,11 @@ export class SimulationEngine {
    *
    * Immutability: the returned arrays and the per-vehicle states are fresh and
    * frozen on every call. The route objects are the very ones the engine
-   * executes. `expandRoute` froze them (route, legs array, every leg and every
-   * edge-ID array), the engine never replaces them, so handing them out cannot
-   * let a caller alter the engine. Later graph changes do not alter them, which
-   * is the point: they are the committed traversal, not a fresh path search.
+   * executes, deeply frozen (route, legs array, every leg and every edge-ID
+   * array), so handing them out cannot let a caller alter the engine. A route
+   * is never mutated: only `replaceCommittedRoute` swaps in a new object with
+   * a higher version. Later graph changes do not alter them, which is the
+   * point: they are the committed traversal, not a fresh path search.
    */
   getRouteProgressSnapshot(): RouteProgressSnapshot {
     return Object.freeze({
@@ -717,15 +966,19 @@ export class SimulationEngine {
     this.#enterEdge(runtime, leg);
   }
 
+  /**
+   * The only place a vehicle starts traversing an edge, so the closed-edge
+   * gate lives here and nowhere else: an edge already entered is never
+   * re-checked.
+   */
   #enterEdge(runtime: VehicleRuntime, leg: RouteLeg): void {
-    const edgeId = leg.edgeIds[runtime.edgeIndexInLeg];
-    if (edgeId === undefined) {
-      throw new Error(
-        `Vehicle ${runtime.vehicleId} has no edge at index ${runtime.edgeIndexInLeg} of leg ${leg.legIndex}`,
-      );
-    }
-
+    const edgeId = this.#requireEdgeId(runtime, leg);
     const edge = this.#graph.getEdge(edgeId);
+
+    if (this.#closedEdgePolicy === "block" && edge.status === "closed") {
+      this.#blockAt(runtime, leg, edgeId);
+      return;
+    }
 
     runtime.phase = "traveling";
     runtime.currentEdgeId = edgeId;
@@ -743,6 +996,63 @@ export class SimulationEngine {
       toNodeId: edge.toNodeId,
       edgeDuration: edge.currentWeight,
     });
+  }
+
+  /**
+   * Holds the vehicle at its current node in front of a closed edge. The
+   * refused edge is not entered, so nothing about it is committed: legIndex
+   * and edgeIndexInLeg point at it and it stays modifiable.
+   */
+  #blockAt(runtime: VehicleRuntime, leg: RouteLeg, edgeId: string): void {
+    const nodeId =
+      runtime.currentNodeId ?? this.#graph.getEdge(edgeId).fromNodeId;
+
+    runtime.phase = "blocked";
+    runtime.currentNodeId = nodeId;
+    runtime.currentEdgeId = null;
+    runtime.edgeDuration = null;
+    runtime.edgeElapsed = 0;
+
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "vehicle.blocked",
+      vehicleId: runtime.vehicleId,
+      routeId: runtime.expanded.routeId,
+      legIndex: leg.legIndex,
+      edgeIndexInLeg: runtime.edgeIndexInLeg,
+      edgeId,
+      nodeId,
+    });
+  }
+
+  /**
+   * Lets a blocked vehicle continue from its node along its (possibly just
+   * replaced) route: it enters the edge at its position, or, when a repaired
+   * leg has no edge left from here, arrives at the leg end.
+   */
+  #resumeBlocked(runtime: VehicleRuntime): void {
+    const leg = this.#requireLeg(runtime);
+    const edgeId = leg.edgeIds[runtime.edgeIndexInLeg] ?? null;
+    const nodeId = runtime.currentNodeId ?? leg.fromNodeId;
+
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "vehicle.unblocked",
+      vehicleId: runtime.vehicleId,
+      routeId: runtime.expanded.routeId,
+      legIndex: runtime.legIndex,
+      edgeIndexInLeg: runtime.edgeIndexInLeg,
+      edgeId,
+      nodeId,
+    });
+
+    runtime.phase = "traveling";
+    if (edgeId === null) {
+      this.#arriveAtLegEnd(runtime, leg);
+      return;
+    }
+
+    this.#enterEdge(runtime, leg);
   }
 
   #arriveAtLegEnd(runtime: VehicleRuntime, leg: RouteLeg): void {
@@ -807,6 +1117,32 @@ export class SimulationEngine {
     return leg;
   }
 
+  #requireEdgeId(runtime: VehicleRuntime, leg: RouteLeg): string {
+    const edgeId = leg.edgeIds[runtime.edgeIndexInLeg];
+    if (edgeId === undefined) {
+      throw new Error(
+        `Vehicle ${runtime.vehicleId} has no edge at index ${runtime.edgeIndexInLeg} of leg ${leg.legIndex}`,
+      );
+    }
+
+    return edgeId;
+  }
+
+  #transitionBudget(): number {
+    let budget = 0;
+    for (const runtime of this.#runtimes) {
+      for (const leg of runtime.expanded.legs) {
+        budget += leg.edgeIds.length + 2;
+      }
+    }
+
+    return budget * 4 + 64;
+  }
+
+  #hasBlockedVehicle(): boolean {
+    return this.#runtimes.some((runtime) => runtime.phase === "blocked");
+  }
+
   #emit(event: SimulationEventInput): void {
     this.#log.append(event);
   }
@@ -838,6 +1174,181 @@ export class SimulationEngine {
       completedAtSimTime: runtime.completedAtSimTime,
     });
   }
+}
+
+function replacementFailure(
+  reason: RouteReplacementFailureReason,
+  detail: string,
+): RouteReplacementResult {
+  return Object.freeze({ ok: false, reason, detail });
+}
+
+/** Name of the first field where two vehicle states differ, or null. */
+function firstStateMismatch(
+  actual: VehicleSimulationState,
+  expected: VehicleSimulationState,
+): string | null {
+  const keys = Object.keys(actual) as (keyof VehicleSimulationState)[];
+  for (const key of keys) {
+    const left: unknown = actual[key];
+    const right: unknown = expected[key];
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (
+        left.length !== right.length ||
+        left.some((value, index) => !Object.is(value, right[index]))
+      ) {
+        return key;
+      }
+      continue;
+    }
+
+    if (!Object.is(left, right)) {
+      return key;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Structural check of a replacement route against the committed one; see
+ * replaceCommittedRoute. Returns a description of the first problem, or null.
+ */
+function checkReplacementRoute(
+  current: ExpandedRoute,
+  next: ExpandedRoute,
+  boundary: RouteEdgePosition,
+  graph: RoadGraph,
+): string | null {
+  if (
+    next.routeId !== current.routeId ||
+    next.vehicleId !== current.vehicleId ||
+    next.depotNodeId !== current.depotNodeId
+  ) {
+    return `Replacement must keep route ${current.routeId}, vehicle ${current.vehicleId} and depot node ${current.depotNodeId}`;
+  }
+
+  if (next.version !== current.version + 1) {
+    return `Replacement version must be ${String(current.version + 1)}, got ${String(next.version)}`;
+  }
+
+  if (next.legs.length !== current.legs.length) {
+    return `Replacement has ${String(next.legs.length)} legs, expected ${String(current.legs.length)}`;
+  }
+
+  let changed = false;
+
+  for (const [legIndex, oldLeg] of current.legs.entries()) {
+    const newLeg = next.legs[legIndex];
+    if (newLeg === undefined) {
+      return `Replacement is missing leg ${String(legIndex)}`;
+    }
+
+    if (
+      newLeg.legIndex !== legIndex ||
+      newLeg.kind !== oldLeg.kind ||
+      newLeg.fromNodeId !== oldLeg.fromNodeId ||
+      newLeg.toNodeId !== oldLeg.toNodeId ||
+      newLeg.arrivalOrderId !== oldLeg.arrivalOrderId ||
+      newLeg.arrivalSequenceNo !== oldLeg.arrivalSequenceNo
+    ) {
+      return `Leg ${String(legIndex)} changes the stop sequence (index, kind, endpoints or arrival order)`;
+    }
+
+    if (!Number.isFinite(newLeg.duration) || newLeg.duration < 0) {
+      return `Leg ${String(legIndex)} has an invalid duration ${String(newLeg.duration)}`;
+    }
+
+    // Number of leading edges that are committed and must be kept verbatim.
+    const preserved =
+      legIndex < boundary.legIndex
+        ? oldLeg.edgeIds.length
+        : legIndex === boundary.legIndex
+          ? boundary.edgeIndexInLeg
+          : 0;
+
+    for (let index = 0; index < preserved; index++) {
+      if (newLeg.edgeIds[index] !== oldLeg.edgeIds[index]) {
+        return `Leg ${String(legIndex)} alters preserved edge ${String(index)} (${String(oldLeg.edgeIds[index])} -> ${String(newLeg.edgeIds[index])})`;
+      }
+    }
+
+    if (legIndex < boundary.legIndex) {
+      if (newLeg.edgeIds.length !== oldLeg.edgeIds.length) {
+        return `Leg ${String(legIndex)} is fully committed and cannot change`;
+      }
+      continue;
+    }
+
+    // The modifiable part starts where the preserved prefix ends.
+    let node = oldLeg.fromNodeId;
+    const lastPreserved = preserved > 0 ? oldLeg.edgeIds[preserved - 1] : undefined;
+    if (lastPreserved !== undefined) {
+      node = graph.getEdge(lastPreserved).toNodeId;
+    }
+
+    for (let index = preserved; index < newLeg.edgeIds.length; index++) {
+      const edgeId = newLeg.edgeIds[index] ?? "";
+      let edge;
+      try {
+        edge = graph.getEdge(edgeId);
+      } catch {
+        return `Leg ${String(legIndex)} uses unknown edge ${edgeId}`;
+      }
+
+      if (edge.status !== "open") {
+        return `Leg ${String(legIndex)} uses closed edge ${edgeId}`;
+      }
+
+      if (edge.fromNodeId !== node) {
+        return `Leg ${String(legIndex)} is not contiguous: edge ${edgeId} starts at ${edge.fromNodeId}, expected ${node}`;
+      }
+
+      node = edge.toNodeId;
+    }
+
+    if (node !== newLeg.toNodeId) {
+      return `Leg ${String(legIndex)} ends at ${node}, expected ${newLeg.toNodeId}`;
+    }
+
+    if (
+      newLeg.edgeIds.length !== oldLeg.edgeIds.length ||
+      newLeg.edgeIds.some((edgeId, index) => edgeId !== oldLeg.edgeIds[index])
+    ) {
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return "Replacement does not change the committed path";
+  }
+
+  return null;
+}
+
+/** A deep-frozen copy, so later changes to the caller's object cannot leak in. */
+function freezeExpandedRoute(route: ExpandedRoute): ExpandedRoute {
+  return Object.freeze({
+    routeId: route.routeId,
+    vehicleId: route.vehicleId,
+    version: route.version,
+    depotNodeId: route.depotNodeId,
+    legs: Object.freeze(
+      route.legs.map((leg) =>
+        Object.freeze({
+          legIndex: leg.legIndex,
+          kind: leg.kind,
+          fromNodeId: leg.fromNodeId,
+          toNodeId: leg.toNodeId,
+          arrivalOrderId: leg.arrivalOrderId,
+          arrivalSequenceNo: leg.arrivalSequenceNo,
+          edgeIds: Object.freeze([...leg.edgeIds]),
+          duration: leg.duration,
+        }),
+      ),
+    ),
+    totalTravelTime: route.totalTravelTime,
+  });
 }
 
 function compareIds(a: string, b: string): number {

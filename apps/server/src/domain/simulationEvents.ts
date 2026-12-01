@@ -1,9 +1,8 @@
 /**
  * Event taxonomy for the Phase 2 simulator.
  *
- * Deliberately limited to the seven events this milestone needs. Dynamic
- * events (closures, breakdowns, cancellations, repairs) belong to Phase 3 and
- * are not anticipated here.
+ * The seven Phase 2 events, plus `vehicle.blocked` / `vehicle.unblocked`
+ * (Phase 3, M4), emitted only with closedEdgePolicy "block".
  *
  * Every event carries a monotonic `seq` assigned by the log, so the log is a
  * total order and never needs re-sorting.
@@ -15,6 +14,8 @@ export type SimulationEventType =
   | "vehicle.edge_completed"
   | "order.served"
   | "vehicle.route_completed"
+  | "vehicle.blocked"
+  | "vehicle.unblocked"
   | "simulation.completed";
 
 interface SimulationEventBase<TType extends SimulationEventType> {
@@ -69,6 +70,36 @@ export interface VehicleRouteCompletedEvent
   readonly totalTravelTime: number;
 }
 
+/**
+ * The engine refused to enter a closed edge (closedEdgePolicy "block"). The
+ * vehicle waits at `nodeId`; (legIndex, edgeIndexInLeg) is the refused edge.
+ */
+export interface VehicleBlockedEvent
+  extends SimulationEventBase<"vehicle.blocked"> {
+  readonly vehicleId: string;
+  readonly routeId: string;
+  readonly legIndex: number;
+  readonly edgeIndexInLeg: number;
+  readonly edgeId: string;
+  readonly nodeId: string;
+}
+
+/**
+ * A blocked vehicle may proceed, after a reopening or a route replacement.
+ * The edge it now enters follows immediately as `vehicle.edge_entered`.
+ * `edgeId` is null only when a replaced leg has no edge left from `nodeId`,
+ * in which case the vehicle arrives at the leg end at once.
+ */
+export interface VehicleUnblockedEvent
+  extends SimulationEventBase<"vehicle.unblocked"> {
+  readonly vehicleId: string;
+  readonly routeId: string;
+  readonly legIndex: number;
+  readonly edgeIndexInLeg: number;
+  readonly edgeId: string | null;
+  readonly nodeId: string;
+}
+
 export interface SimulationCompletedEvent
   extends SimulationEventBase<"simulation.completed"> {
   readonly servedOrderCount: number;
@@ -82,6 +113,8 @@ export type SimulationEvent =
   | VehicleEdgeCompletedEvent
   | OrderServedEvent
   | VehicleRouteCompletedEvent
+  | VehicleBlockedEvent
+  | VehicleUnblockedEvent
   | SimulationCompletedEvent;
 
 type WithoutSeq<TEvent> = TEvent extends SimulationEvent
