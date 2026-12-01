@@ -628,8 +628,15 @@ describe("repeated disruptions", () => {
 
   it("a reopening before the vehicle reaches the edge needs no repair", () => {
     const { engine, orchestrator } = harness({ exit: false });
-    orchestrator.handle(close("B-D", 3)); // unrepairable for now
+    // t=5: A-B in flight; from B nothing leads home, so neither localized
+    // repair nor the fallback can change the route (DEPOT_UNREACHABLE).
+    const closed = orchestrator.handle(close("B-D", 5));
+    expect(outcomeOf(closed)).toMatchObject({ kind: "unrepairable" });
+    expect(closed.repair?.status === "completed" && closed.repair.fallbacks).toMatchObject([
+      { vehicleId: "v1", kind: "failed", reason: "DEPOT_UNREACHABLE" },
+    ]);
 
+    // Reopened at t=6, before the vehicle reaches B at t=7.
     expect(outcomeOf(orchestrator.handle(reopen("B-D", 6)))).toMatchObject({
       kind: "unchanged",
       reason: "ROUTE_ALREADY_VALID",
