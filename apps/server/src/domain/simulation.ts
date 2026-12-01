@@ -19,6 +19,13 @@ export type VehiclePhase =
   | "idle_at_depot"
   | "traveling"
   | "servicing"
+  /**
+   * Waiting at `currentNodeId` in front of the edge at (legIndex,
+   * edgeIndexInLeg), which the engine refused to enter because it is closed.
+   * Only reachable with closedEdgePolicy "block". The refused edge has not
+   * been entered, so it is not committed.
+   */
+  | "blocked"
   | "completed";
 
 export interface VehicleSimulationState {
