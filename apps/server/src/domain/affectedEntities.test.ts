@@ -99,6 +99,8 @@ function makeState(
     completedEdgeIds: [],
     completedLegIndexes: [],
     servedOrderIds: [],
+    skippedOrderIds: [],
+    pendingSkipOrderIds: [],
     serviceElapsed: 0,
     totalTravelTime: 0,
     departedAtSimTime: null,

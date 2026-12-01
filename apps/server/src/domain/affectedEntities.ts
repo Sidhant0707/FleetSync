@@ -60,7 +60,10 @@ import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
  *     plus, while traveling, the edges of the current leg before the
  *     in-flight one;
  *   - completedLegIndexes: 0..n-1 for the n completed legs;
- *   - servedOrderIds: the arrival orders of legs whose service has finished.
+ *   - servedOrderIds: the arrival orders of legs whose service has finished;
+ *   - skippedOrderIds (M7.1): the arrival orders of passed legs whose service
+ *     was cancelled. Each passed leg's arrival order is in exactly one of the
+ *     two lists, and both keep leg order.
  * `[A, C]` is rejected where `[A, B]` is expected even though both have two
  * elements.
  *
@@ -577,10 +580,18 @@ function checkHistory(
     (_, index) => index,
   );
 
+  // A passed leg's arrival order was either served or skipped (M7.1). The
+  // state's skipped IDs decide which; both sequences must then match exactly,
+  // so a skipped ID that no passed leg arrives at, or one listed twice, still
+  // fails.
+  const skipped = new Set(state.skippedOrderIds);
   const expectedServed: string[] = [];
+  const expectedSkipped: string[] = [];
   for (const leg of route.legs.slice(0, expected.servedLegCount)) {
     if (leg.arrivalOrderId !== null) {
-      expectedServed.push(leg.arrivalOrderId);
+      (skipped.has(leg.arrivalOrderId) ? expectedSkipped : expectedServed).push(
+        leg.arrivalOrderId,
+      );
     }
   }
 
@@ -602,6 +613,12 @@ function checkHistory(
       state.vehicleId,
       state.servedOrderIds,
       expectedServed,
+    ) ??
+    sequenceMismatch(
+      "skippedOrderIds",
+      state.vehicleId,
+      state.skippedOrderIds,
+      expectedSkipped,
     )
   );
 }
