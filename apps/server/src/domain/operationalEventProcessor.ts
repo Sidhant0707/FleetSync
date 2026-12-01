@@ -9,6 +9,7 @@ import {
   type OperationalEventRejectionReason,
   type OperationalEventValidationResult,
 } from "./operationalEvents.js";
+import { withDerivedStatuses } from "./orderStatus.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import type {
   RouteProgressSnapshot,
@@ -32,9 +33,12 @@ import type { Order, Vehicle } from "./types.js";
  * ----------------------
  *   0. Gate: run the Milestone 1 validation against the current state. A
  *      rejection returns immediately; the engine is not advanced and nothing
- *      is mutated. This is sound because nothing the validator reads (graph,
- *      orders, vehicles, seen event IDs) is changed by the engine advancing,
- *      so the gate cannot disagree with step 4. Events of the two types
+ *      is mutated. Order statuses are derived from the engine's current
+ *      snapshot (M7.0, see "Order status" below). Advancing the engine can
+ *      only move an order towards `delivered`, so the gate can pass an event
+ *      that step 4 then rejects (for example cancelling an order the vehicle
+ *      serves before the event time); that rejection is reported like any
+ *      other and changes nothing but simulation time. Events of the two types
  *      Milestone 2 does not support are returned as `deferred` here too.
  *   1. Advance the engine to the event's effective time (`advanceTo`).
  *   2. Every transition due at that instant is settled. The engine settles
@@ -88,6 +92,15 @@ import type { Order, Vehicle } from "./types.js";
  * order to that registry only; the engine is not given the order and no route
  * is changed. Rejected, deferred and time-not-reached events do not consume
  * their event ID.
+ *
+ * Order status (M7.0)
+ * -------------------
+ * The registry keeps the orders and the facts that do not come from the
+ * engine (a cancellation; a status of `delivered` supplied at construction).
+ * Every status the validator sees, and every status `getOrders` returns, is
+ * DERIVED from the engine snapshot by `deriveOrderStatuses` (orderStatus.ts):
+ * an order the engine has served is `delivered`, one on a committed route is
+ * `assigned`. Nothing stores a second mutable copy of the status.
  *
  * Preconditions: `graph` is the same RoadGraph instance the engine was built
  * with, and `engine` has been started before `process` is called.
@@ -197,13 +210,13 @@ export class OperationalEventProcessor {
    * Orders known to the processor, in registration order: the orders supplied
    * at construction followed by any created through `order_created` events.
    *
-   * This is the processor's own operational registry, not the engine's state.
-   * The engine never receives created orders, and an order's `status` here is
-   * not synchronized with the engine (an order the engine has served still
-   * reads `pending`). Do not derive service status from it.
+   * Statuses are derived from the engine's current snapshot (M7.0): an order
+   * the engine has served reads `delivered`, one on a committed route reads
+   * `assigned`, a created order the engine was never given reads `pending`.
+   * The UNREACHABLE pool is not known here; the orchestrator adds it.
    */
   getOrders(): readonly Order[] {
-    return Object.freeze([...this.#orders.values()]);
+    return this.#ordersAt(this.#engine.getRouteProgressSnapshot());
   }
 
   process(event: OperationalEvent): OperationalEventProcessingResult {
@@ -216,7 +229,7 @@ export class OperationalEventProcessor {
     }
 
     // Step 0: gate. Nothing has been advanced or mutated yet.
-    const gate = this.#validate(event, before.simTime);
+    const gate = this.#validate(event, before);
     if (!gate.ok) {
       return rejected(event.id, gate, []);
     }
@@ -253,7 +266,7 @@ export class OperationalEventProcessor {
     }
 
     // Step 4: validate at the settled instant, then skip or apply.
-    const decision = this.#validate(event, snapshot.simTime);
+    const decision = this.#validate(event, snapshot);
     if (!decision.ok) {
       return rejected(event.id, decision, simulationEvents);
     }
@@ -309,17 +322,30 @@ export class OperationalEventProcessor {
 
   #validate(
     event: OperationalEvent,
-    currentSimTime: number,
+    snapshot: RouteProgressSnapshot,
   ): OperationalEventValidationResult {
+    const orders = new Map<string, Order>();
+    for (const order of this.#ordersAt(snapshot)) {
+      orders.set(order.id, order);
+    }
+
     const context: OperationalEventContext = {
       graph: this.#graph,
-      orders: this.#orders,
+      orders,
       vehicles: this.#vehicles,
-      currentSimTime,
+      currentSimTime: snapshot.simTime,
       seenEventIds: this.#seenEventIds,
     };
 
     return validateOperationalEvent(event, context);
+  }
+
+  /** The registry with statuses derived from `snapshot`, in registration order. */
+  #ordersAt(snapshot: RouteProgressSnapshot): readonly Order[] {
+    return withDerivedStatuses({
+      orders: [...this.#orders.values()],
+      snapshot,
+    });
   }
 }
 
