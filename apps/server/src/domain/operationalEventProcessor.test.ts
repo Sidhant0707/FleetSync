@@ -794,3 +794,68 @@ describe("OperationalEventProcessor lands on fractional event times exactly", ()
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// order status derived from the engine (M7.0)
+// ---------------------------------------------------------------------------
+
+describe("OperationalEventProcessor order status (M7.0)", () => {
+  const cancel = (id: string, effectiveTime: number, orderId: string): OperationalEvent => ({
+    type: "order_cancelled",
+    id,
+    effectiveTime,
+    orderId,
+  });
+
+  it("rejects cancelling an order the engine has already served (registry still says pending)", () => {
+    const { processor, engine, orders } = harness();
+    // A is served at t=5 on arrival; move past it with an applied event.
+    applied(processor.process(retimed("e1", 6, "B-D", 2)));
+    expect(orders.find((o) => o.id === "A")?.status).toBe("pending");
+
+    const result = processor.process(cancel("e2", 6, "A"));
+
+    expect(result).toMatchObject({
+      status: "rejected",
+      reason: "ORDER_ALREADY_DELIVERED",
+      simulationEvents: [],
+    });
+    expect(engine.getState().simTime).toBe(6);
+    // The rejected event did not consume its ID.
+    expect(processor.process(cancel("e2", 6, "B"))).toMatchObject({ status: "deferred" });
+  });
+
+  it("still defers cancelling an order that has not been served yet", () => {
+    const { processor } = harness();
+    applied(processor.process(retimed("e1", 6, "B-D", 2)));
+
+    expect(processor.process(cancel("e2", 6, "B"))).toMatchObject({
+      status: "deferred",
+      eventType: "order_cancelled",
+    });
+  });
+
+  it("returns statuses derived from the engine at the current instant", () => {
+    const { processor, engine } = harness();
+    const statuses = (): Record<string, string> =>
+      Object.fromEntries(processor.getOrders().map((o) => [o.id, o.status]));
+
+    expect(statuses()).toEqual({ A: "assigned", B: "assigned" });
+
+    applied(processor.process(orderCreated("e1", 6, "N1")));
+    expect(statuses()).toEqual({ A: "delivered", B: "assigned", N1: "pending" });
+
+    engine.advanceTo(12);
+    expect(statuses()).toEqual({ A: "delivered", B: "delivered", N1: "pending" });
+  });
+
+  it("treats an order served exactly at the event time as delivered (transitions settle first)", () => {
+    const { processor, engine } = harness();
+    engine.advanceTo(5);
+
+    expect(processor.process(cancel("e1", 5, "A"))).toMatchObject({
+      status: "rejected",
+      reason: "ORDER_ALREADY_DELIVERED",
+    });
+  });
+});
