@@ -189,6 +189,11 @@ interface VehicleRuntime {
   readonly completedEdgeIds: string[];
   readonly completedLegIndexes: number[];
   readonly servedOrderIds: string[];
+  /**
+   * Orders loaded on this vehicle at departure: the arrival orders of its
+   * initial route. A replacement plan may only serve orders from this set.
+   */
+  readonly ownedOrderIds: ReadonlySet<string>;
 }
 
 /**
@@ -340,6 +345,11 @@ export class SimulationEngine {
         completedEdgeIds: [],
         completedLegIndexes: [],
         servedOrderIds: [],
+        ownedOrderIds: new Set(
+          expanded.legs.flatMap((leg) =>
+            leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId],
+          ),
+        ),
       });
 
       for (const leg of expanded.legs) {
@@ -378,6 +388,39 @@ export class SimulationEngine {
    */
   replaceCommittedRoute(
     request: RouteReplacementRequest,
+  ): RouteReplacementResult {
+    return this.#replace(request, "path");
+  }
+
+  /**
+   * Replaces one vehicle's remaining stop plan (Phase 3, M5 fallback):
+   * the remaining stops may be re-ordered and stops may be dropped, unlike
+   * replaceCommittedRoute, which keeps the stop sequence fixed.
+   *
+   * Every staleness guard of replaceCommittedRoute applies unchanged, and so
+   * does the preserved prefix: legs before the vehicle's first modifiable
+   * position are kept verbatim (so served orders and the order of a leg in
+   * progress up to its in-flight edge cannot change), and in the boundary
+   * leg the edges before the boundary are kept. From the boundary on:
+   *   - legs are numbered and chained, the last leg returns to the depot,
+   *     every other leg arrives at an order, kinds match their position and
+   *     arrival sequence numbers continue 1..n across the whole route;
+   *   - every new edge exists, is open and is contiguous;
+   *   - each remaining order is served at most once, is not one already
+   *     served, and was loaded on this vehicle at departure (orders never
+   *     move between vehicles);
+   *   - something actually changes.
+   * Dropped orders are the caller's to track (the UNREACHABLE pool).
+   */
+  replaceCommittedPlan(
+    request: RouteReplacementRequest,
+  ): RouteReplacementResult {
+    return this.#replace(request, "plan");
+  }
+
+  #replace(
+    request: RouteReplacementRequest,
+    mode: "path" | "plan",
   ): RouteReplacementResult {
     if (this.#status !== "running") {
       return replacementFailure(
@@ -442,12 +485,21 @@ export class SimulationEngine {
       );
     }
 
-    const problem = checkReplacementRoute(
-      runtime.expanded,
-      request.newRoute,
-      boundary,
-      this.#graph,
-    );
+    const problem =
+      mode === "path"
+        ? checkReplacementRoute(
+            runtime.expanded,
+            request.newRoute,
+            boundary,
+            this.#graph,
+          )
+        : checkPlanReplacement(
+            runtime.expanded,
+            request.newRoute,
+            boundary,
+            this.#graph,
+            runtime.ownedOrderIds,
+          );
     if (problem !== null) {
       return replacementFailure("INVALID_ROUTE", problem);
     }
@@ -1324,6 +1376,179 @@ function checkReplacementRoute(
   }
 
   return null;
+}
+
+/**
+ * Structural check of a replacement stop plan; see replaceCommittedPlan.
+ * Returns a description of the first problem, or null.
+ */
+function checkPlanReplacement(
+  current: ExpandedRoute,
+  next: ExpandedRoute,
+  boundary: RouteEdgePosition,
+  graph: RoadGraph,
+  ownedOrderIds: ReadonlySet<string>,
+): string | null {
+  if (
+    next.routeId !== current.routeId ||
+    next.vehicleId !== current.vehicleId ||
+    next.depotNodeId !== current.depotNodeId
+  ) {
+    return `Replacement must keep route ${current.routeId}, vehicle ${current.vehicleId} and depot node ${current.depotNodeId}`;
+  }
+
+  if (next.version !== current.version + 1) {
+    return `Replacement version must be ${String(current.version + 1)}, got ${String(next.version)}`;
+  }
+
+  const b = boundary.legIndex;
+  if (next.legs.length <= b) {
+    return `Replacement has ${String(next.legs.length)} legs; the committed part needs more than ${String(b)}`;
+  }
+
+  // Legs before the boundary leg: verbatim.
+  const served = new Set<string>();
+  for (let index = 0; index < b; index++) {
+    const oldLeg = current.legs[index];
+    const newLeg = next.legs[index];
+    if (
+      oldLeg === undefined ||
+      newLeg === undefined ||
+      !sameLegStop(newLeg, oldLeg) ||
+      !sameEdgeIds(newLeg.edgeIds, oldLeg.edgeIds)
+    ) {
+      return `Leg ${String(index)} is committed and cannot change`;
+    }
+    if (oldLeg.arrivalOrderId !== null) {
+      served.add(oldLeg.arrivalOrderId);
+    }
+  }
+
+  const oldBoundaryLeg = current.legs[b];
+  const newBoundaryLeg = next.legs[b];
+  if (oldBoundaryLeg === undefined || newBoundaryLeg === undefined) {
+    return `Replacement is missing boundary leg ${String(b)}`;
+  }
+  const kept = boundary.edgeIndexInLeg;
+  if (
+    newBoundaryLeg.fromNodeId !== oldBoundaryLeg.fromNodeId ||
+    !sameEdgeIds(
+      newBoundaryLeg.edgeIds.slice(0, kept),
+      oldBoundaryLeg.edgeIds.slice(0, kept),
+    ) ||
+    newBoundaryLeg.edgeIds.length < kept
+  ) {
+    return `Leg ${String(b)} alters its ${String(kept)} committed edge(s)`;
+  }
+
+  const count = next.legs.length;
+  let sequenceNo = served.size;
+  let previousEnd = oldBoundaryLeg.fromNodeId;
+  const remaining = new Set<string>();
+
+  for (let index = b; index < count; index++) {
+    const leg = next.legs[index];
+    if (leg === undefined) {
+      return `Replacement is missing leg ${String(index)}`;
+    }
+    const label = `Leg ${String(index)}`;
+    if (leg.legIndex !== index) {
+      return `${label} is numbered ${String(leg.legIndex)}`;
+    }
+    if (leg.fromNodeId !== previousEnd) {
+      return `${label} starts at ${leg.fromNodeId}, expected ${previousEnd}`;
+    }
+    const isLast = index === count - 1;
+    const kind = isLast ? "stop_to_depot" : index === 0 ? "depot_to_stop" : "stop_to_stop";
+    if (leg.kind !== kind) {
+      return `${label} has kind ${leg.kind}, expected ${kind}`;
+    }
+    if (!Number.isFinite(leg.duration) || leg.duration < 0) {
+      return `${label} has an invalid duration ${String(leg.duration)}`;
+    }
+
+    if (isLast) {
+      if (
+        leg.arrivalOrderId !== null ||
+        leg.arrivalSequenceNo !== null ||
+        leg.toNodeId !== current.depotNodeId
+      ) {
+        return `${label} must return to depot ${current.depotNodeId} without an order`;
+      }
+    } else {
+      const orderId = leg.arrivalOrderId;
+      sequenceNo += 1;
+      if (orderId === null) {
+        return `${label} arrives at no order before the end of the route`;
+      }
+      if (leg.arrivalSequenceNo !== sequenceNo) {
+        return `${label} has sequence number ${String(leg.arrivalSequenceNo)}, expected ${String(sequenceNo)}`;
+      }
+      if (served.has(orderId) || remaining.has(orderId)) {
+        return `${label} serves order ${orderId} a second time`;
+      }
+      if (!ownedOrderIds.has(orderId)) {
+        return `${label} serves order ${orderId}, which this vehicle never carried`;
+      }
+      remaining.add(orderId);
+    }
+
+    let node = leg.fromNodeId;
+    const start = index === b ? kept : 0;
+    if (start > 0) {
+      const last = leg.edgeIds[start - 1];
+      node = last === undefined ? node : graph.getEdge(last).toNodeId;
+    }
+    for (let edgeIndex = start; edgeIndex < leg.edgeIds.length; edgeIndex++) {
+      const edgeId = leg.edgeIds[edgeIndex] ?? "";
+      if (!graph.hasEdge(edgeId)) {
+        return `${label} uses unknown edge ${edgeId}`;
+      }
+      const edge = graph.getEdge(edgeId);
+      if (edge.status !== "open") {
+        return `${label} uses closed edge ${edgeId}`;
+      }
+      if (edge.fromNodeId !== node) {
+        return `${label} is not contiguous: edge ${edgeId} starts at ${edge.fromNodeId}, expected ${node}`;
+      }
+      node = edge.toNodeId;
+    }
+    if (node !== leg.toNodeId) {
+      return `${label} ends at ${node}, expected ${leg.toNodeId}`;
+    }
+    previousEnd = leg.toNodeId;
+  }
+
+  const unchanged =
+    count === current.legs.length &&
+    next.legs.every((leg, index) => {
+      const old = current.legs[index];
+      return (
+        old !== undefined &&
+        sameLegStop(leg, old) &&
+        sameEdgeIds(leg.edgeIds, old.edgeIds)
+      );
+    });
+  if (unchanged) {
+    return "Replacement does not change the committed plan";
+  }
+
+  return null;
+}
+
+function sameLegStop(a: RouteLeg, b: RouteLeg): boolean {
+  return (
+    a.legIndex === b.legIndex &&
+    a.kind === b.kind &&
+    a.fromNodeId === b.fromNodeId &&
+    a.toNodeId === b.toNodeId &&
+    a.arrivalOrderId === b.arrivalOrderId &&
+    a.arrivalSequenceNo === b.arrivalSequenceNo
+  );
+}
+
+function sameEdgeIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
 /** A deep-frozen copy, so later changes to the caller's object cannot leak in. */
