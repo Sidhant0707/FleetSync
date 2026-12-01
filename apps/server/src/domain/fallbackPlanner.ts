@@ -53,6 +53,18 @@ export interface FallbackInput extends SequenceLimits {
   readonly vehicleId: string;
   /** Orders this vehicle carries but that are not on its route (UNREACHABLE). */
   readonly heldOrderIds: readonly string[];
+  /**
+   * Initial order for the search. "warm" (default, mode B): the current
+   * order. "cold": a fresh nearest-neighbour order from the decision node,
+   * ignoring the current plan (the evaluation's cold reference strategy).
+   */
+  readonly start?: "warm" | "cold";
+  /**
+   * Default true: leave a feasible plan alone unless an order can be
+   * re-inserted. False re-plans anyway (cold reference); an identical result
+   * is still reported as unchanged.
+   */
+  readonly churnGuard?: boolean;
 }
 
 interface FallbackBase {
@@ -152,11 +164,13 @@ export function planFallback(input: FallbackInput): FallbackResult {
     graph,
     nodeIds: [decision, route.depotNodeId, ...stops.map((s) => s.nodeId)],
   });
+  const cost = (from: string, to: string): number =>
+    getCost(matrix, from, to)?.distance ?? Number.POSITIVE_INFINITY;
   const sequence = planFeasibleSequence({
     startNodeId: decision,
     endNodeId: route.depotNodeId,
-    stops,
-    cost: (from, to) => getCost(matrix, from, to)?.distance ?? Number.POSITIVE_INFINITY,
+    stops: input.start === "cold" ? nearestNeighbourOrder(decision, stops, cost) : stops,
+    cost,
     ...(input.moves === undefined ? {} : { moves: input.moves }),
     ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
     ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),
@@ -177,7 +191,11 @@ export function planFallback(input: FallbackInput): FallbackResult {
   const dropped = remaining.filter((id) => !chosen.has(id));
 
   // Churn guard: a feasible committed plan is only changed to re-insert.
-  if (reinserted.length === 0 && !suffixHasClosedEdge(route, b, kept, graph)) {
+  if (
+    (input.churnGuard ?? true) &&
+    reinserted.length === 0 &&
+    !suffixHasClosedEdge(route, b, kept, graph)
+  ) {
     return ok({ ...base, kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE", stillHeld });
   }
 
@@ -185,6 +203,10 @@ export function planFallback(input: FallbackInput): FallbackResult {
   const built = buildPlanRoute(route, b, kept, decision, sequence.order, nodeOf, graph);
   if (typeof built === "string") {
     return ok({ ...base, kind: "failed", reason: "VALIDATION_FAILED", detail: built });
+  }
+
+  if (sameLegs(built, route)) {
+    return ok({ ...base, kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE", stillHeld });
   }
 
   const heldAfter = new Map<string, string>();
@@ -304,6 +326,54 @@ function suffixHasClosedEdge(
     leg.edgeIds
       .slice(leg.legIndex === b ? kept : 0)
       .some((id) => graph.getEdge(id).status === "closed"),
+  );
+}
+
+/** Greedy nearest neighbour from `start`; ties by stop ID. */
+function nearestNeighbourOrder(
+  start: string,
+  stops: readonly SequenceStop[],
+  cost: (from: string, to: string) => number,
+): SequenceStop[] {
+  const left = [...stops].sort((a, b) => compareIds(a.id, b.id));
+  const order: SequenceStop[] = [];
+  let at = start;
+  while (left.length > 0) {
+    let best = 0;
+    for (let index = 1; index < left.length; index++) {
+      const candidate = left[index];
+      const current = left[best];
+      if (
+        candidate !== undefined &&
+        current !== undefined &&
+        cost(at, candidate.nodeId) < cost(at, current.nodeId)
+      ) {
+        best = index;
+      }
+    }
+    const [next] = left.splice(best, 1);
+    if (next === undefined) {
+      break;
+    }
+    order.push(next);
+    at = next.nodeId;
+  }
+  return order;
+}
+
+function sameLegs(a: ExpandedRoute, b: ExpandedRoute): boolean {
+  return (
+    a.legs.length === b.legs.length &&
+    a.legs.every((leg, index) => {
+      const other = b.legs[index];
+      return (
+        other !== undefined &&
+        leg.arrivalOrderId === other.arrivalOrderId &&
+        leg.toNodeId === other.toNodeId &&
+        leg.edgeIds.length === other.edgeIds.length &&
+        leg.edgeIds.every((id, i) => id === other.edgeIds[i])
+      );
+    })
   );
 }
 

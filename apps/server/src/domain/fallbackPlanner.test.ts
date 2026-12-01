@@ -214,6 +214,54 @@ describe("planFallback: re-sequencing", () => {
   });
 });
 
+describe("planFallback: cold start and churn guard (evaluation reference)", () => {
+  /** v1 serves A, C, B: feasible but not the cheapest order (15 vs 14). */
+  function acb(): Fixture {
+    const graph = ring();
+    const orders = [order("A", "A"), order("B", "B"), order("C", "C")];
+    const vehicles = [vehicle("v1")];
+    const engine = new SimulationEngine({
+      graph,
+      depot: { id: "d1", name: "Depot", nodeId: "D" },
+      routes: [route("v1", "A", "C", "B")],
+      orders,
+      vehicles,
+      closedEdgePolicy: "block",
+    });
+    engine.start();
+    engine.advanceTo(2);
+    return { engine, graph, orders, vehicles };
+  }
+
+  it("by default never re-plans a feasible route for a cheaper order", () => {
+    expect(planOf(inputOf(acb()))).toMatchObject({ kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE" });
+  });
+
+  it("without the churn guard improves a feasible route", () => {
+    const plan = replanned(planOf(inputOf(acb(), { churnGuard: false })));
+    expect(plan.sequence).toEqual(["B", "C"]);
+    expect(plan.score.cost).toBeLessThan(plan.initialScore.cost);
+  });
+
+  it("cold start ignores the current order", () => {
+    const fx = acb();
+    const plan = replanned(planOf(inputOf(fx, { churnGuard: false, start: "cold" })));
+    expect(plan.sequence).toEqual(["B", "C"]);
+    // The initial score is that of the nearest-neighbour start (B, C: 2+2+5),
+    // not of the committed order A, C, B (10).
+    expect(plan.initialScore).toEqual({ infiniteLegs: 0, cost: 9 });
+  });
+
+  it("reports an identical re-plan as unchanged", () => {
+    const fx = fixture();
+    fx.engine.advanceTo(2); // A, B, C is already the cheapest order
+    expect(planOf(inputOf(fx, { churnGuard: false, start: "cold" }))).toMatchObject({
+      kind: "unchanged",
+      reason: "PLAN_ALREADY_FEASIBLE",
+    });
+  });
+});
+
 describe("planFallback: UNREACHABLE pool", () => {
   /** B dropped at t=2 and committed; returns the fixture at t=3. */
   function withHeldB(): Fixture {
