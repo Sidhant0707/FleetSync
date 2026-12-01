@@ -73,6 +73,10 @@ export class RoadGraph {
     return snapshotNode(node);
   }
 
+  hasEdge(edgeId: string): boolean {
+    return this.#edges.has(edgeId);
+  }
+
   getEdge(edgeId: string): RoadEdge {
     return snapshotEdge(this.#requireEdge(edgeId));
   }
