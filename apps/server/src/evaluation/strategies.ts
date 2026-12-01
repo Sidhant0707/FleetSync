@@ -1,0 +1,306 @@
+import { identifyAffectedEntities } from "../domain/affectedEntities.js";
+import { OperationalEventOrchestrator } from "../domain/eventOrchestrator.js";
+import { planFallback } from "../domain/fallbackPlanner.js";
+import { checkFleetInvariants } from "../domain/fleetInvariants.js";
+import type { OperationalEvent } from "../domain/operationalEvents.js";
+import { OperationalEventProcessor } from "../domain/operationalEventProcessor.js";
+import type { RoadGraph } from "../domain/RoadGraph.js";
+import { SimulationEngine } from "../domain/simulation.js";
+import { buildCostMatrix, getCost } from "../domain/travelCost.js";
+import type { Order, Route, RouteStop, Vehicle } from "../domain/types.js";
+import type { BenchmarkInstance } from "./instance.js";
+
+/**
+ * The four compared strategies (Phase 3, M6.1). All run the same engine
+ * (closedEdgePolicy "block": a vehicle that meets a closed edge waits in
+ * front of it), see the same events at the same simulation times, and are
+ * measured the same way.
+ *
+ *   naive        nearest-neighbour routes, no repair
+ *   static_only  the static Clarke-Wright plan, no repair
+ *   cold         static plan; on every event, every vehicle's remaining
+ *                stops are re-planned from scratch (nearest-neighbour start,
+ *                unbounded 2-opt/Or-opt, no churn guard): a cold full
+ *                re-optimization reference, still a heuristic
+ *   fleetsync    static plan; localized repair (M4), warm-started bounded
+ *                fallback (M5) only where that fails
+ *
+ * Every strategy retries blocked vehicles after a reopening (the engine
+ * behaviour of a waiting vehicle), so "no repair" means no re-planning.
+ */
+
+export const STRATEGIES = ["naive", "static_only", "cold", "fleetsync"] as const;
+export type StrategyId = (typeof STRATEGIES)[number];
+
+export interface RunMetrics {
+  readonly strategy: StrategyId;
+  readonly totalOrders: number;
+  readonly delivered: number;
+  /** Orders taken off routes as unreachable and still undelivered. */
+  readonly unreachable: number;
+  readonly blockedVehicles: number;
+  readonly completed: boolean;
+  /** Completion time, or null if the run did not complete. */
+  readonly makespan: number | null;
+  readonly totalTravelTime: number;
+  readonly vehiclesUsed: number;
+  readonly events: number;
+  /** Events whose M2 identification reported at least one affected route. */
+  readonly affectingEvents: number;
+  /** Wall-clock ms spent handling events (processing + any re-planning). */
+  readonly latencyMeanMs: number;
+  readonly latencyMaxMs: number;
+  /** Committed route changes (sum of committed-path version increments). */
+  readonly routeChanges: number;
+  /** Remaining stops whose position changed or that were dropped/added. */
+  readonly stopChurn: number;
+  /** fleetsync: events that needed the warm fallback for some vehicle. */
+  readonly fallbackEvents: number;
+  /** Invariant violations seen after any event or at the end (must be 0). */
+  readonly invariantViolations: number;
+}
+
+export interface RunOptions {
+  /** Simulation time to run to after the last event. */
+  readonly horizon: number;
+}
+
+export function runStrategy(
+  strategy: StrategyId,
+  instance: BenchmarkInstance,
+  events: readonly OperationalEvent[],
+  options: RunOptions,
+): RunMetrics {
+  const graph = instance.buildGraph();
+  const routes = strategy === "naive" ? nearestNeighbourRoutes(instance, graph) : instance.staticRoutes;
+  const engine = new SimulationEngine({
+    graph,
+    depot: instance.depot,
+    routes,
+    orders: instance.orders,
+    vehicles: instance.vehicles,
+    closedEdgePolicy: "block",
+  });
+  engine.start();
+
+  const orchestrator =
+    strategy === "fleetsync"
+      ? new OperationalEventOrchestrator({ engine, graph, orders: instance.orders, vehicles: instance.vehicles })
+      : null;
+  const processor =
+    orchestrator === null
+      ? new OperationalEventProcessor({ engine, graph, orders: instance.orders, vehicles: instance.vehicles })
+      : null;
+  const coldHeld = new Map<string, string>();
+
+  const latencies: number[] = [];
+  let stopChurn = 0;
+  let fallbackEvents = 0;
+  let affectingEvents = 0;
+  let invariantViolations = 0;
+
+  const held = (): ReadonlyMap<string, string> =>
+    orchestrator !== null
+      ? new Map(orchestrator.getUnreachableOrders().map((u) => [u.orderId, u.vehicleId]))
+      : coldHeld;
+
+  const check = (): void => {
+    invariantViolations += checkFleetInvariants({
+      snapshot: engine.getRouteProgressSnapshot(),
+      graph,
+      orders: instance.orders,
+      vehicles: instance.vehicles,
+      heldOrders: held(),
+    }).violations.length;
+  };
+
+  for (const event of [...events].sort((a, b) => a.effectiveTime - b.effectiveTime)) {
+    // Bring the engine to the event time outside the timed section, so the
+    // latency measures handling only, not simulated travel.
+    if (engine.getState().simTime < event.effectiveTime && engine.getState().status === "running") {
+      engine.advanceTo(event.effectiveTime);
+    }
+    const before = remainingSequences(engine);
+    const snapshot = engine.getRouteProgressSnapshot();
+
+    const start = performance.now();
+    if (orchestrator !== null) {
+      const result = orchestrator.handle(event);
+      if (result.repair?.status === "completed" && result.repair.fallbacks.length > 0) {
+        fallbackEvents += 1;
+      }
+    } else if (processor !== null) {
+      const result = processor.process(event);
+      if (result.status === "applied") {
+        if (strategy === "cold") {
+          coldReplan(engine, graph, instance, coldHeld);
+        }
+        if (event.type === "road_reopened") {
+          engine.retryBlockedVehicles();
+        }
+      }
+    }
+    latencies.push(performance.now() - start);
+
+    if (isAffecting(event, snapshot)) {
+      affectingEvents += 1;
+    }
+    stopChurn += churnBetween(before, remainingSequences(engine));
+    check();
+  }
+
+  if (engine.getState().status === "running") {
+    engine.advanceTo(Math.max(options.horizon, engine.getState().simTime));
+  }
+  check();
+
+  const state = engine.getState();
+  const finalRoutes = engine.getRouteProgressSnapshot().routes;
+  return Object.freeze({
+    strategy,
+    totalOrders: instance.orders.length,
+    delivered: state.deliveries.length,
+    unreachable: [...held().keys()].filter((id) => !state.deliveries.some((d) => d.orderId === id)).length,
+    blockedVehicles: state.vehicles.filter((v) => v.phase === "blocked").length,
+    completed: state.status === "completed",
+    makespan: state.completedAtSimTime,
+    totalTravelTime: state.vehicles.reduce((sum, v) => sum + v.totalTravelTime, 0),
+    vehiclesUsed: finalRoutes.filter((r) => r.legs.length > 1).length,
+    events: events.length,
+    affectingEvents,
+    latencyMeanMs: latencies.length === 0 ? 0 : latencies.reduce((a, b) => a + b, 0) / latencies.length,
+    latencyMaxMs: latencies.length === 0 ? 0 : Math.max(...latencies),
+    routeChanges: finalRoutes.reduce((sum, r) => sum + (r.version - 1), 0),
+    stopChurn,
+    fallbackEvents,
+    invariantViolations,
+  });
+}
+
+/** Cold reference: every vehicle re-planned from scratch, in vehicleId order. */
+function coldReplan(
+  engine: SimulationEngine,
+  graph: RoadGraph,
+  instance: BenchmarkInstance,
+  held: Map<string, string>,
+): void {
+  for (const vehicle of [...instance.vehicles].sort((a, b) => (a.id < b.id ? -1 : 1))) {
+    const result = planFallback({
+      snapshot: engine.getRouteProgressSnapshot(),
+      graph,
+      orders: instance.orders,
+      vehicles: instance.vehicles,
+      vehicleId: vehicle.id,
+      heldOrderIds: [...held.entries()].filter(([, v]) => v === vehicle.id).map(([o]) => o),
+      start: "cold",
+      churnGuard: false,
+      maxPasses: 10_000,
+      maxEvaluations: 10_000_000,
+    });
+    if (!result.ok || result.plan.kind !== "replanned") {
+      continue;
+    }
+    const plan = result.plan;
+    const committed = engine.replaceCommittedPlan({
+      vehicleId: plan.vehicleId,
+      expectedSimTime: plan.expectedSimTime,
+      expectedRoute: plan.expectedRoute,
+      expectedVehicleState: plan.expectedVehicleState,
+      newRoute: plan.route,
+    });
+    if (committed.ok) {
+      for (const orderId of plan.reinserted) held.delete(orderId);
+      for (const orderId of plan.dropped) held.set(orderId, plan.vehicleId);
+    }
+  }
+}
+
+/** Naive baseline: vehicles in turn take the nearest order that still fits. */
+export function nearestNeighbourRoutes(instance: BenchmarkInstance, graph: RoadGraph): Route[] {
+  const matrix = buildCostMatrix({
+    graph,
+    nodeIds: [instance.depot.nodeId, ...instance.orders.map((o) => o.nodeId)],
+  });
+  const cost = (a: string, b: string): number => getCost(matrix, a, b)?.distance ?? Number.POSITIVE_INFINITY;
+  const left = [...instance.orders].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const routes: Route[] = [];
+
+  for (const vehicle of instance.vehicles) {
+    const stops: RouteStop[] = [];
+    let at = instance.depot.nodeId;
+    let load = 0;
+    while (true) {
+      let best: Order | undefined;
+      for (const o of left) {
+        if (load + o.demand <= vehicle.capacity && (best === undefined || cost(at, o.nodeId) < cost(at, best.nodeId))) {
+          best = o;
+        }
+      }
+      if (best === undefined) break;
+      left.splice(left.indexOf(best), 1);
+      stops.push({ orderId: best.id, sequenceNo: stops.length + 1 });
+      load += best.demand;
+      at = best.nodeId;
+    }
+    if (stops.length > 0) {
+      routes.push({ id: `route-${vehicle.id}`, vehicleId: vehicle.id, version: 1, stops });
+    }
+  }
+  if (left.length > 0) {
+    throw new Error(`Naive construction left ${String(left.length)} orders unassigned`);
+  }
+  return routes;
+}
+
+function remainingSequences(engine: SimulationEngine): Map<string, string[]> {
+  const snapshot = engine.getRouteProgressSnapshot();
+  const result = new Map<string, string[]>();
+  snapshot.routes.forEach((r, index) => {
+    const served = new Set(snapshot.vehicleStates[index]?.servedOrderIds ?? []);
+    result.set(
+      r.vehicleId,
+      r.legs.flatMap((leg) =>
+        leg.arrivalOrderId === null || served.has(leg.arrivalOrderId) ? [] : [leg.arrivalOrderId],
+      ),
+    );
+  });
+  return result;
+}
+
+/**
+ * Stop churn per vehicle: stops dropped or added, plus the minimum number of
+ * common stops that must move to turn the old order into the new one
+ * (common count minus the longest common subsequence).
+ */
+export function churnBetween(before: Map<string, string[]>, after: Map<string, string[]>): number {
+  let churn = 0;
+  for (const [vehicleId, old] of before) {
+    const next = after.get(vehicleId) ?? [];
+    const common = old.filter((id) => next.includes(id));
+    const nextCommon = next.filter((id) => old.includes(id));
+    churn += old.length - common.length + (next.length - nextCommon.length);
+    churn += common.length - lcsLength(common, nextCommon);
+  }
+  return churn;
+}
+
+function lcsLength(a: readonly string[], b: readonly string[]): number {
+  const row = new Array<number>(b.length + 1).fill(0);
+  for (const x of a) {
+    let diagonal = 0;
+    for (let j = 1; j <= b.length; j++) {
+      const above = row[j] as number;
+      row[j] = x === b[j - 1] ? diagonal + 1 : Math.max(above, row[j - 1] as number);
+      diagonal = above;
+    }
+  }
+  return row[b.length] as number;
+}
+
+function isAffecting(event: OperationalEvent, snapshot: ReturnType<SimulationEngine["getRouteProgressSnapshot"]>): boolean {
+  if (event.type !== "road_closed" && event.type !== "travel_time_changed") {
+    return false;
+  }
+  const result = identifyAffectedEntities(event, { routes: snapshot.routes, vehicleStates: snapshot.vehicleStates });
+  return result.ok && result.affectedRoutes.length > 0;
+}
