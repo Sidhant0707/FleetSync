@@ -12,6 +12,7 @@
 \usepackage{array}
 \usepackage{booktabs}
 \usepackage{multirow}
+\usepackage{algorithmic}
 
 % correct bad hyphenation here
 \hyphenation{op-tical net-works semi-conduc-tor re-optim-ization Fleet-Sync}
@@ -30,7 +31,12 @@ Email: sidhantkumar0707@gmail.com}
 \IEEEauthorblockA{Department of Computer Science\\and Engineering\\
 G. L. Bajaj Institute of Technology\\and Management\\
 Greater Noida, India\\
-Email: [to be added]}}
+Email: Styaprakashprajapati7@gmail.com}
+\and
+\IEEEauthorblockN{Ms. Priya Singh}
+\IEEEauthorblockA{Department of Computer Science\\and Engineering\\
+G. L. Bajaj Institute of Technology\\and Management\\
+Greater Noida, India}}
 
 \maketitle
 
@@ -110,7 +116,37 @@ Completed & none & none \\
 If a repair is impossible, a vehicle must not drive onto a closed edge and wait forever with an infinite locked duration. With the \texttt{block} policy the engine refuses entry to a closed edge only at the moment of entry: the vehicle waits at its node, simulation time keeps advancing so that later events can be processed, and a reopening or a route replacement resumes it. An edge already entered is never re-checked or interrupted.
 
 \section{Methodology}
+\begin{figure}[t]
+\centering
+\footnotesize
+\begin{minipage}{0.97\columnwidth}
+\begin{algorithmic}[1]
+\REQUIRE event $e$, engine $E$ (block policy), graph $G$, pool $U$
+\STATE $r \leftarrow$ \textsc{Validate}$(e)$; \textbf{if} rejected \textbf{return} $r$
+\STATE $E$.\textsc{AdvanceTo}$(e.t)$ \COMMENT{settles due transitions}
+\STATE $S \leftarrow E$.\textsc{Snapshot}$()$ \COMMENT{pre-mutation}
+\STATE \textsc{Apply}$(e, G)$; $A \leftarrow$ \textsc{Affected}$(e, S)$
+\FORALL{vehicles $v$ in id order}
+  \STATE $b \leftarrow$ \textsc{Boundary}$(S_v)$; $L \leftarrow$ event legs $\cup$ hazard legs at/after $b$
+  \STATE $\pi \leftarrow$ re-path each leg in $L$ with Dijkstra
+  \IF{every mandatory leg has a path}
+    \STATE $E$.\textsc{ReplaceRoute}$(v, \pi, S)$ \COMMENT{guarded}
+  \ELSE
+    \STATE $(\sigma, D) \leftarrow$ \textsc{Seq}$(b, \text{stops}_v \cup U_v)$ \COMMENT{2-opt/Or-opt}
+    \STATE \textbf{if} depot reachable \textbf{then} $E$.\textsc{ReplacePlan}$(v,\sigma)$; $U_v \leftarrow D$
+  \ENDIF
+\ENDFOR
+\STATE \textbf{if} $e$ is a reopening \textbf{then} $E$.\textsc{RetryBlocked}$()$
+\STATE \textbf{assert} \textsc{FleetInvariants}$(E, U)$
+\end{algorithmic}
+\end{minipage}
+\caption{Event handling with localized repair and warm-started fallback.}
+\label{fig:alg}
+\end{figure}
+
 \subsection{Localized Repair (Mode C)}
+Fig.~\ref{fig:alg} summarizes how one event is handled; the steps are detailed below.
+
 With the stop sequence fixed, legs are independent, so the smallest repair is per leg. For each affected vehicle the planner collects (i) \emph{event legs}, the legs of the event's occurrences at or after the boundary, re-filtered rather than trusted, and (ii) \emph{hazard legs}, legs whose modifiable edges include any currently closed edge, which catches routes left unrepaired by an earlier failure. Each such leg is re-pathed with Dijkstra from the end of its preserved prefix to its own end. Closed legs are mandatory and must change; retimed legs change only if a strictly cheaper path exists, and ties keep the old path. Repair is atomic per vehicle: if any mandatory leg has no path, no route is offered for that vehicle.
 
 \subsection{Warm-Started Bounded Fallback (Mode B)}
@@ -118,6 +154,9 @@ For each vehicle whose localized repair failed, the fallback starts from the veh
 
 \subsection{Guarded Plan Replacement and Versioning}
 A replacement is committed only if the engine is at the planned simulation time, still holds the exact route object the plan was made against, and the vehicle state matches the planned state field by field (phase, position, current edge, locked duration, elapsed time and full histories). The engine independently re-checks structure: committed legs and the committed prefix of the boundary leg are identical, but are not checked against the current graph, so an edge closed after it was traversed is accepted; every new edge exists, is open and is contiguous; each order appears once and belongs to the vehicle. The committed-path version increases by one per change, which makes any plan made from an older snapshot detectably stale. After every event a fleet-wide check verifies commitment consistency, route structure, unique assignment and capacity.
+
+\subsection{Illustrative Example}
+Consider one vehicle serving stops $A$ and $B$ on the route $D \to A \to B \to D$ with travel times 5, 2 and 5. At $t=5$ it has completed $D \to A$, served $A$ and entered $A \to B$, whose duration of 2 is now locked. If $B \to D$ closes at $t=5$, the boundary is the first edge of the return leg and the decision node is $B$. If the network offers $B \to A \to D$, localized repair replaces only the return leg; the vehicle reaches $B$ at $t=7$ and the depot at $t=14$, and $D \to A$, the service at $A$ and the in-flight $A \to B$ are untouched. If $B$ has no other exit, localized repair reports that no path exists and the fallback reports \texttt{DEPOT\_UNREACHABLE}; the vehicle still serves $B$, is then held at $B$ instead of entering the closed edge, and resumes when the road reopens. A closure of $A \to B$ at the same instant changes nothing, because that edge is already committed. Finally, if a closure leaves a route in which $B$ can no longer reach the next stop $C$ but $C$ can reach $B$, localized repair fails on the fixed order $A, B, C$, and the fallback re-sequences it to $A, C, B$.
 
 \subsection{Experimental Design}
 \emph{Instances.} Synthetic directed grid networks are generated from a seed: neighbouring intersections are joined in both directions with independent integer weights in $[2,9]$, and about a quarter of the pairs become one-way streets while strong connectivity is preserved. One-way streets make some closures impossible to absorb without re-sequencing. Tier A has a $6{\times}6$ grid, 15 orders and 3 vehicles; Tier B $9{\times}9$, 40 orders, 5 vehicles; Tier C $12{\times}12$, 90 orders, 9 vehicles. Demands are 1--3 units and the homogeneous capacity is the smallest value for which the static planner assigns every order.
@@ -130,7 +169,26 @@ A replacement is committed only if the engine is at the planned simulation time,
 
 \section{Experimental Evaluation}
 \subsection{Feasibility and Correctness}
-Across all 1440 runs no fleet invariant was violated, CPP was 100\% and CAR was 0\% for every strategy, the latter by design since orders never change vehicles. Without disruption the three Clarke--Wright-based strategies coincide (mean travel 161.1, 412.9 and 874.0 for Tiers A--C), while naive routing needs 26.8--34.1\% more travel.
+Across all 1440 runs no fleet invariant was violated, CPP was 100\% and CAR was 0\% for every strategy, the latter by design since orders never change vehicles. Without disruption the three Clarke--Wright-based strategies coincide (Table~\ref{tab:static}), while naive nearest-neighbour routing needs 26.8--34.1\% more travel, which confirms that the static plan is a sensible starting point. The same table shows what doing nothing costs: across 20 runs per scenario, between 21 and 52 static-only vehicles ended the horizon blocked in front of a closed edge, together with the orders they still carried.
+
+\begin{table}[t]
+\caption{Static plans and the cost of not repairing (20 seeds)}
+\label{tab:static}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+& & \multicolumn{3}{c}{S1 travel time} & \multicolumn{3}{c}{Static-only blocked vehicles} \\
+\cmidrule(lr){3-5}\cmidrule(l){6-8}
+Tier & Orders & Naive & C--W & Gap (\%) & Closure & Multi & Isolation \\
+\midrule
+A & 15 & 204.2 & 161.1 & 26.8 & 24 & 40 & 22 \\
+B & 40 & 553.8 & 412.9 & 34.1 & 23 & 47 & 21 \\
+C & 90 & 1141.3 & 874.0 & 30.6 & 23 & 52 & 22 \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 \begin{table*}[t]
 \caption{Service, latency and plan stability (20 seeds per row; latency in ms; St = static-only, C = cold reference, F = FleetSync)}
@@ -202,13 +260,20 @@ Tier & Scenario & C & F & C & F & rate (\%) & events & eff. (\%) & C & F \\
 Table~\ref{tab:main} shows that static-only, which simply waits in front of closed edges, lost 33--169 orders per scenario over 20 seeds. FleetSync and the cold reference lost exactly the same number in every row, recovering 93.9--98.5\% of static-only's undelivered orders under closures and 55.8--72.4\% under isolation. The orders still undelivered under isolation are unreachable for every strategy: all edges into the stop are closed, and FleetSync reports them in its \texttt{UNREACHABLE} pool instead of leaving vehicles blocked. With a reopening, static-only also delivers everything, because its waiting vehicles resume.
 
 \subsection{Latency}
-FleetSync's median latency stayed between 0.11 and 0.50\,ms in all scenarios, whereas the cold reference grew with problem size from about 0.6--0.9\,ms (Tier A) to 3.8--14.6\,ms (Tier C). For a single closure the median speed-up was 4.5$\times$, 15.3$\times$ and 29.1$\times$ for Tiers A, B and C (Fig.~\ref{fig:closure}a); across all disrupted scenarios it ranged from 4.5$\times$ to 36$\times$. The 95th percentile is dominated by events that need the fallback, which is visible under isolation (Tier C: 4.31\,ms for FleetSync versus 18.73\,ms for cold).
+FleetSync's median latency stayed between 0.11 and 0.50\,ms in all scenarios, whereas the cold reference grew with problem size from about 0.6--0.9\,ms (Tier A) to 3.8--14.6\,ms (Tier C). For a single closure the median speed-up was 4.5$\times$, 15.3$\times$ and 29.1$\times$ for Tiers A, B and C (Fig.~\ref{fig:closure}a); across all disrupted scenarios it ranged from 4.5$\times$ to 36$\times$. Fig.~\ref{fig:scaling} shows the same trend for every scenario: the cold reference grows roughly with the number of stops it re-sequences per event, while FleetSync's latency stays almost flat because it re-paths only the affected legs. The 95th percentile is dominated by events that need the fallback, which is visible under isolation (Tier C: 4.31\,ms for FleetSync versus 18.73\,ms for cold).
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{fig_closure.pdf}
 \caption{Single road closure: (a) median event-handling latency (log scale) and (b) modified-route rate, by problem tier.}
 \label{fig:closure}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_latency_scaling.pdf}
+\caption{Median event-handling latency against problem size for all disrupted scenarios (grey: cold reference; blue: FleetSync; log scale).}
+\label{fig:scaling}
 \end{figure}
 
 \subsection{Plan Stability}
@@ -219,6 +284,9 @@ Stability is bought with a modest amount of travel. Relative to the cold referen
 
 \subsection{Repair Behaviour}
 Localized repair alone resolved 90--100\% of affecting events in all scenarios except isolation, where it resolved 50.0--53.7\% and the fallback handled the rest. A stress test with a single evaluation allowed in the fallback still produced a feasible plan, but by dropping a stop instead of re-ordering, confirming that the bound trades service quality rather than safety.
+
+\subsection{Discussion: When to Re-Optimize}
+The results suggest a division of labour rather than a winner. When an event affects few vehicles, as a single closure or a local slowdown does, localized repair resolves it in well under a millisecond, leaves every other vehicle's plan byte-identical, and loses little travel efficiency. The fallback matters for the minority of events that the fixed stop order cannot absorb; in our runs these were dominated by isolation, where it was needed in about half of the affecting events and kept vehicles moving instead of blocked. Cold re-optimization recovered a few travel units more, but it touched a larger share of the fleet and reordered stops on almost every event, which in practice means re-instructing drivers and revising customer arrival times. A dispatcher that values plan stability, or that must answer events in tight real-time loops on larger fleets, can therefore use localized repair as the default response and reserve broader re-optimization for scheduled, low-frequency improvement steps, for example between delivery waves.
 
 \subsection{Threats to Validity}
 The networks are synthetic grids, not road data, and results may differ on real topologies. Latency is wall-clock and machine-dependent, although the ordering between strategies was stable across a separate run on Windows (Node.js~24). The cold reference is a heuristic re-sequencing with the same neighbourhoods; a different reference, such as an exact or commercial solver, could change the quality gap. Orders do not move between vehicles in any strategy, so reassignment is not exercised (future scope), and our drop-instead-of-wait policy for stops with no way back to the depot is one of several defensible choices.
@@ -238,7 +306,7 @@ The following are outside the present implementation and evaluation and are left
 \end{itemize}
 
 \section*{Acknowledgment}
-The authors thank the Department of Computer Science and Engineering, G. L. Bajaj Institute of Technology and Management, for supporting this major project.
+The authors thank the Department of Computer Science and Engineering, G. L. Bajaj Institute of Technology and Management, for supporting this major project carried out under the guidance of Ms. Priya Singh.
 
 \begin{thebibliography}{13}
 \bibitem{pillac2013} V. Pillac, M. Gendreau, C. Gu\'eret, and A. L. Medaglia, ``A review of dynamic vehicle routing problems,'' \textit{Eur. J. Oper. Res.}, vol.~225, no.~1, pp.~1--11, 2013, doi: 10.1016/j.ejor.2012.08.015.
