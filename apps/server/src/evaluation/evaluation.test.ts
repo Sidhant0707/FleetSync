@@ -284,7 +284,7 @@ describe("benchmark report", () => {
   it("runs a small grid and renders CSV and markdown", () => {
     const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S2_closure"] as const, seeds: [1, 2], strategies: STRATEGIES };
     const rows = runBenchmark(config);
-    expect(rows).toHaveLength(2 * 2 * 4);
+    expect(rows).toHaveLength(2 * 2 * STRATEGIES.length);
     const csv = toCsv(rows).trim().split("\n");
     expect(csv[0]).toBe(CSV_COLUMNS.join(","));
     expect(csv).toHaveLength(rows.length + 1);
@@ -292,6 +292,23 @@ describe("benchmark report", () => {
     expect(md).toContain("## Tier A");
     expect(md).toContain("### S2_closure");
     expect(md).toContain("| fleetsync |");
+    expect(md).toContain("| fleetsync_reassign |");
+    expect(md).toContain("| Reassignment (M8.5) |");
+    expect(md).toContain("Paired by seed (reassign - keep)");
+  });
+
+  it("fleetsync_reassign sends an isolated stop to the pool instead of keeping it (M8.5)", () => {
+    const instance = generateInstance("A", 2);
+    const baseline = runBaseline(instance);
+    const events = buildScenario("S2_isolation", instance, baseline);
+    const options = { horizon: baseline.makespan * 6 };
+    const keep = runStrategy("fleetsync", instance, events, options);
+    const reassign = runStrategy("fleetsync_reassign", instance, events, options);
+    expect(keep.unreachable).toBe(1);
+    expect(keep.releasedOrders + keep.unassignedOrders).toBe(0);
+    // No vehicle can reach an isolated stop: released, never inserted, unserved.
+    expect(reassign).toMatchObject({ unreachable: 0, unassignedOrders: 1, releasedOrders: 1, poolInsertions: 0, invariantViolations: 0 });
+    expect(reassign.delivered).toBe(keep.delivered);
   });
 
   it("computes nearest-rank percentiles", () => {
@@ -300,7 +317,7 @@ describe("benchmark report", () => {
     expect(percentile([7], 95)).toBe(7);
   });
 
-  it("disruption metrics: committed progress always kept, no reassignment, bounded rates", () => {
+  it("disruption metrics: committed progress always kept, reassignment only through the pool, bounded rates", () => {
     for (const seed of [1, 2, 3]) {
       const instance = generateInstance("A", seed);
       const baseline = runBaseline(instance);
@@ -309,7 +326,14 @@ describe("benchmark report", () => {
         for (const strategy of STRATEGIES) {
           const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
           expect(m.committedPreserved).toBe(m.committedChecked);
-          expect(m.reassignedOrders).toBe(0);
+          if (strategy === "fleetsync_reassign") {
+            // An order changes vehicle only by a release then a pool insertion.
+            expect(m.reassignedOrders).toBeLessThanOrEqual(m.poolInsertions);
+            expect(m.poolInsertions).toBeLessThanOrEqual(m.releasedOrders);
+          } else {
+            expect(m.reassignedOrders).toBe(0);
+            expect(m.unassignedOrders + m.releasedOrders + m.poolInsertions).toBe(0);
+          }
           expect(m.modifiedRoutes).toBeLessThanOrEqual(m.activeRoutes);
           expect(m.invertedPairs).toBeLessThanOrEqual(m.comparablePairs);
           expect(m.latenciesMs).toHaveLength(events.length);

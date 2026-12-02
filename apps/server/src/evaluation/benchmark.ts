@@ -22,6 +22,10 @@ import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
  *                        Cancelled orders are never counted as undelivered.
  *   travel saved         (S6) static-only travel minus the strategy's travel,
  *                        same seed: what responding to cancellations saves
+ *   reassignment (M8.5) fleetsync vs fleetsync_reassign, paired by seed:
+ *                        unserved = unreachable + unassigned, releases, pool
+ *                        insertions, CAR, travel difference, seeds with
+ *                        more / fewer / equal deliveries
  * BenchmarkCost (secondary, Notion policy weights; lateness is N/A because
  * time windows are not implemented): travel + 30 x (vehicles used - 1)
  * + 5 x stop churn.
@@ -84,6 +88,8 @@ export const CSV_COLUMNS = [
   "modifiedRoutes", "activeRoutes", "invertedPairs", "comparablePairs",
   "reassignedOrders", "comparableOrders", "committedPreserved", "committedChecked",
   "cancelledOrders", "skippedStops",
+  // M8.5 (appended; 0 for every arm but fleetsync_reassign)
+  "unassignedOrders", "releasedOrders", "poolInsertions",
 ] as const;
 
 export function toCsv(rows: readonly BenchmarkRow[]): string {
@@ -216,7 +222,53 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
         );
       }
       out.push("", `Derived: ${derived.join("; ")}.`, "");
+      out.push(...reassignmentSection(cell));
     }
   }
   return `${out.join("\n")}\n`;
+}
+
+/**
+ * M8.5: fleetsync vs fleetsync_reassign in one cell, paired by seed
+ * (design frozen in M8.5-BENCHMARK.md). Descriptive only.
+ */
+function reassignmentSection(cell: readonly BenchmarkRow[]): string[] {
+  const keep = cell.filter((r) => r.strategy === "fleetsync");
+  const reassign = cell.filter((r) => r.strategy === "fleetsync_reassign");
+  if (keep.length === 0 || reassign.length === 0) return [];
+  const unserved = (r: BenchmarkRow): number => r.unreachable + r.unassignedOrders;
+  const out = [
+    "| Reassignment (M8.5) | Service rate % | Unserved | Releases | Pool insertions | Customer reassignment % | Latency p50 ms | Latency p95 ms |",
+    "|---|---|---|---|---|---|---|---|",
+  ];
+  for (const runs of [keep, reassign]) {
+    const lat = runs.flatMap((r) => r.latenciesMs);
+    const sum = (f: (r: BenchmarkRow) => number): number => runs.reduce((a, r) => a + f(r), 0);
+    const comparable = sum((r) => r.comparableOrders);
+    out.push(
+      `| ${runs[0]?.strategy ?? ""} | ${fmt(stat(runs.map((r) => (100 * r.delivered) / (r.totalOrders - r.cancelledOrders))))} | ${String(sum(unserved))} | ${String(sum((r) => r.releasedOrders))} | ${String(sum((r) => r.poolInsertions))} | ${comparable === 0 ? "N/A" : ((100 * sum((r) => r.reassignedOrders)) / comparable).toFixed(2)} | ${lat.length === 0 ? "N/A" : percentile(lat, 50).toFixed(3)} | ${lat.length === 0 ? "N/A" : percentile(lat, 95).toFixed(3)} |`,
+    );
+  }
+  let more = 0;
+  let fewer = 0;
+  let same = 0;
+  const deliveredDiff: number[] = [];
+  const travelDiff: number[] = [];
+  for (const r of reassign) {
+    const k = keep.find((x) => x.seed === r.seed);
+    if (k === undefined) continue;
+    const d = r.delivered - k.delivered;
+    deliveredDiff.push(d);
+    if (d > 0) more += 1;
+    else if (d < 0) fewer += 1;
+    else same += 1;
+    if (k.totalTravelTime > 0) travelDiff.push((100 * (r.totalTravelTime - k.totalTravelTime)) / k.totalTravelTime);
+  }
+  const median = (v: readonly number[]): string => (v.length === 0 ? "N/A" : percentile(v, 50).toFixed(2));
+  out.push(
+    "",
+    `Paired by seed (reassign - keep): delivered more in ${String(more)}, fewer in ${String(fewer)}, same in ${String(same)} seeds; median delivered difference ${median(deliveredDiff)}; median travel difference ${median(travelDiff)}%.`,
+    "",
+  );
+  return out;
 }

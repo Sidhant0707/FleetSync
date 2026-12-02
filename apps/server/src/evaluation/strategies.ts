@@ -36,7 +36,8 @@ import type { BenchmarkInstance } from "./instance.js";
  * orders count neither as delivered nor as undelivered.
  */
 
-export const STRATEGIES = ["naive", "static_only", "cold", "fleetsync"] as const;
+/** fleetsync_reassign (M8.5): fleetsync with unreachablePolicy "reassign". */
+export const STRATEGIES = ["naive", "static_only", "cold", "fleetsync", "fleetsync_reassign"] as const;
 export type StrategyId = (typeof STRATEGIES)[number];
 
 export interface RunMetrics {
@@ -49,6 +50,12 @@ export interface RunMetrics {
    * stops that were driven to instead of removed from the plan.
    */
   readonly skippedStops: number;
+  /** Orders in the unassigned pool and not delivered at the end (M8.5). */
+  readonly unassignedOrders: number;
+  /** T2 releases: dropped orders sent to the unassigned pool (M8.5). */
+  readonly releasedOrders: number;
+  /** T3 insertions from the unassigned pool, modes C and B (M8.5). */
+  readonly poolInsertions: number;
   readonly delivered: number;
   /** Orders taken off routes as unreachable and still undelivered. */
   readonly unreachable: number;
@@ -118,8 +125,14 @@ export function runStrategy(
   engine.start();
 
   const orchestrator =
-    strategy === "fleetsync"
-      ? new OperationalEventOrchestrator({ engine, graph, orders: instance.orders, vehicles: instance.vehicles })
+    strategy === "fleetsync" || strategy === "fleetsync_reassign"
+      ? new OperationalEventOrchestrator({
+          engine,
+          graph,
+          orders: instance.orders,
+          vehicles: instance.vehicles,
+          ...(strategy === "fleetsync_reassign" ? { unreachablePolicy: "reassign" as const } : {}),
+        })
       : null;
   const processor =
     orchestrator === null
@@ -141,6 +154,8 @@ export function runStrategy(
   let fallbackEvents = 0;
   let affectingEvents = 0;
   let invariantViolations = 0;
+  let releasedOrders = 0;
+  let poolInsertions = 0;
 
   const held = (): ReadonlyMap<string, string> =>
     orchestrator !== null
@@ -163,6 +178,7 @@ export function runStrategy(
       orders: currentOrders(),
       vehicles: instance.vehicles,
       heldOrders: held(),
+      ...(orchestrator === null ? {} : { unassignedOrders: new Set(orchestrator.getUnassignedOrders()) }),
       deliveries: engine.getState().deliveries,
       assignments: engine.getOrderAssignments(),
     }).violations.length;
@@ -185,6 +201,12 @@ export function runStrategy(
       }
       if (result.repair?.status === "cancellation" && result.repair.cancellation.kind === "replanned") {
         fallbackEvents += 1;
+      }
+      if (result.repair?.status === "completed" || result.repair?.status === "cancellation") {
+        for (const a of result.repair.assignments) {
+          if (a.kind === "released") releasedOrders += 1;
+          if (a.kind === "inserted") poolInsertions += 1;
+        }
       }
     } else if (processor !== null) {
       const result = processor.process(event);
@@ -283,6 +305,11 @@ export function runStrategy(
     totalOrders: instance.orders.length,
     cancelledOrders: cancelledIds().length,
     skippedStops: engine.getEvents().filter((e) => e.type === "order.skipped").length,
+    unassignedOrders: (orchestrator?.getUnassignedOrders() ?? []).filter(
+      (id) => !state.deliveries.some((d) => d.orderId === id),
+    ).length,
+    releasedOrders,
+    poolInsertions,
     delivered: state.deliveries.length,
     unreachable: [...held().keys()].filter((id) => !state.deliveries.some((d) => d.orderId === id)).length,
     blockedVehicles: state.vehicles.filter((v) => v.phase === "blocked").length,
