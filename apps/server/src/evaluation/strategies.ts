@@ -164,6 +164,7 @@ export function runStrategy(
       vehicles: instance.vehicles,
       heldOrders: held(),
       deliveries: engine.getState().deliveries,
+      assignments: engine.getOrderAssignments(),
     }).violations.length;
   };
 
@@ -192,7 +193,11 @@ export function runStrategy(
         // keeps status derivation out of the timed section.
         if (event.type === "order_cancelled") {
           processorCancelled.add(event.orderId);
-          coldHeld.delete(event.orderId);
+          // M8.1: a held (cold) or unassigned order is cancelled in the
+          // engine in one operation; the held set follows on success.
+          if (engine.cancelOrder(event.orderId).ok) {
+            coldHeld.delete(event.orderId);
+          }
         }
         if (strategy === "cold") {
           coldReplan(engine, graph, instance, coldHeld, [...processorCancelled]);
@@ -337,6 +342,7 @@ function coldReplan(
       expectedRoute: plan.expectedRoute,
       expectedVehicleState: plan.expectedVehicleState,
       newRoute: plan.route,
+      cancelledOrderIds: plan.removed,
     });
     if (committed.ok) {
       for (const orderId of plan.reinserted) held.delete(orderId);

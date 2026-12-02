@@ -16,6 +16,7 @@ import {
   type UnchangedReason,
 } from "./routeRepair.js";
 import type {
+  OrderAssignmentFailureReason,
   RouteReplacementFailureReason,
   SimulationEngine,
   StopServiceCancellationFailureReason,
@@ -190,7 +191,8 @@ export type CancellationOutcome =
       readonly reason:
         | "INCONSISTENT_INPUT"
         | "NOT_CANCELLABLE"
-        | StopServiceCancellationFailureReason;
+        | StopServiceCancellationFailureReason
+        | OrderAssignmentFailureReason;
       readonly detail: string;
     };
 
@@ -501,6 +503,7 @@ export class OperationalEventOrchestrator {
         expectedRoute: plan.expectedRoute,
         expectedVehicleState: plan.expectedVehicleState,
         newRoute: plan.route,
+        cancelledOrderIds: plan.removed,
       });
       if (!committed.ok) {
         results.push({
@@ -543,7 +546,9 @@ export class OperationalEventOrchestrator {
    */
   #handleCancellation(orderId: string): RepairReport {
     const simulationEvents: SimulationEvent[] = [];
-    const removedFromPool = this.#held.delete(orderId);
+    // M8.1: the held set changes only after the engine accepted the
+    // cancellation, so a refusal leaves both sides unchanged.
+    const wasHeld = this.#held.has(orderId);
     const snapshot = this.#engine.getRouteProgressSnapshot();
 
     const planned = planCancellationRepair({
@@ -562,9 +567,21 @@ export class OperationalEventOrchestrator {
     } else {
       const plan = planned.plan;
       switch (plan.kind) {
-        case "off_route":
-          cancellation = { orderId, kind: "off_route", removedFromPool };
+        case "off_route": {
+          // One engine operation: unassigned or held -> cancelled. An order
+          // the engine never registered (created, not inserted) has no entry.
+          const registered = this.#engine
+            .getOrderAssignments()
+            .some((entry) => entry.orderId === orderId);
+          const result = registered ? this.#engine.cancelOrder(orderId) : null;
+          if (result === null || result.ok) {
+            this.#held.delete(orderId);
+            cancellation = { orderId, kind: "off_route", removedFromPool: wasHeld };
+          } else {
+            cancellation = { orderId, kind: "failed", reason: result.reason, detail: result.detail };
+          }
           break;
+        }
 
         case "spliced": {
           const committed = this.#engine.replaceCommittedPlan({
@@ -573,6 +590,7 @@ export class OperationalEventOrchestrator {
             expectedRoute: plan.expectedRoute,
             expectedVehicleState: plan.expectedVehicleState,
             newRoute: plan.route,
+            cancelledOrderIds: [orderId],
           });
           if (committed.ok) {
             simulationEvents.push(...committed.events);
@@ -599,6 +617,7 @@ export class OperationalEventOrchestrator {
             expectedRoute: f.expectedRoute,
             expectedVehicleState: f.expectedVehicleState,
             newRoute: f.route,
+            cancelledOrderIds: f.removed,
           });
           if (committed.ok) {
             simulationEvents.push(...committed.events);
@@ -707,6 +726,7 @@ export class OperationalEventOrchestrator {
       vehicles: this.#vehicles,
       heldOrders: this.#held,
       deliveries: this.#engine.getState().deliveries,
+      assignments: this.#engine.getOrderAssignments(),
     });
   }
 }

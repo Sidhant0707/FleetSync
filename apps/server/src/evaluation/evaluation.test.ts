@@ -158,6 +158,42 @@ describe("S6_cancellation (M7.5)", () => {
   });
 });
 
+describe("cancelling a held order (M8.1)", () => {
+  it("every strategy keeps the engine map consistent when an isolated (held) order is cancelled later", () => {
+    const instance = generateInstance("A", 5);
+    const baseline = runBaseline(instance);
+    const isolation = buildScenario("S2_isolation", instance, baseline);
+    const first = isolation[0];
+    if (first === undefined || first.type !== "road_closed") throw new Error("expected closures");
+    const target = instance.buildGraph().getEdge(first.edgeId).toNodeId;
+    const isolatedOrder = instance.orders.find((o) => o.nodeId === target);
+    if (isolatedOrder === undefined) throw new Error("no order at the isolated node");
+    const events = [
+      ...isolation,
+      { id: "cancel-isolated", type: "order_cancelled" as const, effectiveTime: first.effectiveTime + 1, orderId: isolatedOrder.id },
+    ];
+
+    const run = (strategy: (typeof STRATEGIES)[number], withCancel: boolean) =>
+      runStrategy(strategy, instance, withCancel ? events : isolation, { horizon: baseline.makespan * 6 });
+
+    for (const strategy of STRATEGIES) {
+      const m = run(strategy, true);
+      expect(`${strategy}: ${String(m.invariantViolations)}`).toBe(`${strategy}: 0`);
+      expect(m.unreachable).toBe(0); // no cancelled order is left in any held set
+    }
+    // Control: without the cancellation, cold and FleetSync hold the order.
+    expect(run("cold", false).unreachable).toBe(1);
+    expect(run("fleetsync", false).unreachable).toBe(1);
+    // With it, the held order is cancelled (static-only still has it on its
+    // blocked route). Naive's different routes had already delivered it, so
+    // its cancellation is rejected as ORDER_ALREADY_DELIVERED.
+    for (const strategy of ["static_only", "cold", "fleetsync"] as const) {
+      expect(run(strategy, true).cancelledOrders).toBe(1);
+    }
+    expect(run("naive", true).cancelledOrders).toBe(0);
+  });
+});
+
 describe("runStrategy", () => {
   const deterministic = (m: ReturnType<typeof runStrategy>): unknown => ({
     ...m,
