@@ -281,7 +281,7 @@ describe("SimulationEngine.cancelStopService: rejections", () => {
     });
   });
 
-  it("rejects an order not on the route and a second cancellation of the same order", () => {
+  it("rejects an order not on the route; a second cancellation of the same order is a no-op (M8.0)", () => {
     const f = fixture();
     f.engine.advanceTo(1);
     expect(f.engine.cancelStopService(requestFor(f.engine, "X"))).toMatchObject({
@@ -290,10 +290,9 @@ describe("SimulationEngine.cancelStopService: rejections", () => {
     });
 
     expect(f.engine.cancelStopService(requestFor(f.engine, "B"))).toEqual({ ok: true });
-    expect(f.engine.cancelStopService(requestFor(f.engine, "B"))).toMatchObject({
-      ok: false,
-      reason: "ALREADY_CANCELLED",
-    });
+    const before = vehicleState(f.engine);
+    expect(f.engine.cancelStopService(requestFor(f.engine, "B"))).toEqual({ ok: true });
+    expect(vehicleState(f.engine)).toEqual(before);
     expect(vehicleState(f.engine).pendingSkipOrderIds).toEqual(["B"]);
   });
 

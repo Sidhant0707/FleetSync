@@ -349,12 +349,17 @@ describe("SimulationEngine.replaceCommittedPlan: rejections", () => {
     );
   });
 
-  it("rejects serving an order again, twice, or one this vehicle never carried", () => {
+  it("rejects serving an order again, twice, or one the engine does not know (M8.0)", () => {
     const { fx } = atTwo();
     const extra = { ...fx, orders: [...fx.orders, order("Z", "B")] };
     expectRejected(fx, planRequest(fx, ["A", "B", "C"]), /serves order A a second time/);
     expectRejected(fx, planRequest(fx, ["B", "B"]), /serves order B a second time/);
-    expectRejected(fx, planRequest(extra, ["B", "Z"]), /never carried/);
+
+    // Z was never registered with the engine: rejected, nothing changes.
+    const before = fx.engine.getRouteProgressSnapshot();
+    const result = fx.engine.replaceCommittedPlan(planRequest(extra, ["B", "Z"]));
+    expect(result).toMatchObject({ ok: false, reason: "UNKNOWN_ORDER" });
+    expect(fx.engine.getRouteProgressSnapshot()).toEqual(before);
   });
 
   it("rejects broken structure", () => {
