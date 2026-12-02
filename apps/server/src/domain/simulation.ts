@@ -159,6 +159,12 @@ export interface RouteReplacementRequest {
   readonly expectedRoute: ExpandedRoute;
   readonly expectedVehicleState: VehicleSimulationState;
   readonly newRoute: ExpandedRoute;
+  /**
+   * replaceCommittedPlan only (M8): orders this plan drops that become
+   * `cancelled` in the same commit. Each must be assigned to this vehicle (or
+   * already cancelled) and absent from the new route.
+   */
+  readonly cancelledOrderIds?: readonly string[];
 }
 
 export type RouteReplacementFailureReason =
@@ -168,7 +174,13 @@ export type RouteReplacementFailureReason =
   | "STALE_ROUTE"
   | "PROGRESS_MISMATCH"
   | "VEHICLE_COMPLETED"
-  | "INVALID_ROUTE";
+  | "INVALID_ROUTE"
+  /** M8: the plan names an order the engine does not know. */
+  | "UNKNOWN_ORDER"
+  /** M8: the plan serves a cancelled order (other than a pending skip it keeps). */
+  | "ORDER_CANCELLED"
+  /** M8: the plan serves, or cancels, an order assigned to another vehicle. */
+  | "ORDER_ASSIGNED_ELSEWHERE";
 
 export type RouteReplacementResult =
   | {
@@ -206,8 +218,7 @@ export type StopServiceCancellationFailureReason =
   | "VEHICLE_COMPLETED"
   | "ORDER_NOT_ON_ROUTE"
   | "ORDER_ALREADY_PASSED"
-  | "ORDER_IN_SERVICE"
-  | "ALREADY_CANCELLED";
+  | "ORDER_IN_SERVICE";
 
 export type StopServiceCancellationResult =
   | { readonly ok: true }
@@ -216,6 +227,58 @@ export type StopServiceCancellationResult =
       readonly reason: StopServiceCancellationFailureReason;
       readonly detail: string;
     };
+
+/**
+ * Fleet-wide current assignment of one order (Phase 3, M8.0):
+ *   assigned    the vehicle authorized to serve it: on its route ahead, held
+ *               by it (UNREACHABLE), or already served by it;
+ *   unassigned  available; any vehicle may claim it with a plan;
+ *   cancelled   terminal: never served, never claimed, never released.
+ */
+export type OrderAssignmentState = "assigned" | "unassigned" | "cancelled";
+
+export interface OrderAssignment {
+  readonly orderId: string;
+  readonly state: OrderAssignmentState;
+  /** Set only when `state` is "assigned". */
+  readonly vehicleId: string | null;
+}
+
+/** A request to release one held order from a vehicle (M8.0). */
+export interface OrderReleaseRequest {
+  readonly vehicleId: string;
+  readonly orderId: string;
+  readonly expectedSimTime: number;
+  readonly expectedRoute: ExpandedRoute;
+  readonly expectedVehicleState: VehicleSimulationState;
+}
+
+export type OrderAssignmentFailureReason =
+  | "NOT_RUNNING"
+  | "UNKNOWN_VEHICLE"
+  | "STALE_SIM_TIME"
+  | "STALE_ROUTE"
+  | "PROGRESS_MISMATCH"
+  | "INVALID_ORDER_ID"
+  | "UNKNOWN_ORDER"
+  | "ORDER_ALREADY_REGISTERED"
+  | "ORDER_CANCELLED"
+  | "ORDER_NOT_ASSIGNED_TO_VEHICLE"
+  | "ORDER_ALREADY_SERVED"
+  | "ORDER_STILL_ON_ROUTE";
+
+export type OrderAssignmentResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: OrderAssignmentFailureReason;
+      readonly detail: string;
+    };
+
+interface AssignmentEntry {
+  state: OrderAssignmentState;
+  vehicleId: string | null;
+}
 
 interface VehicleRuntime {
   readonly vehicleId: string;
@@ -236,11 +299,6 @@ interface VehicleRuntime {
   readonly servedOrderIds: string[];
   readonly skippedOrderIds: string[];
   pendingSkipOrderIds: string[];
-  /**
-   * Orders loaded on this vehicle at departure: the arrival orders of its
-   * initial route. A replacement plan may only serve orders from this set.
-   */
-  readonly ownedOrderIds: ReadonlySet<string>;
 }
 
 /**
@@ -266,6 +324,8 @@ export class SimulationEngine {
   readonly #runtimes: readonly VehicleRuntime[];
   #maxSteps: number;
   readonly #deliveries: OrderDeliveryRecord[] = [];
+  /** M8.0: every registered order's current assignment. */
+  readonly #assignments = new Map<string, AssignmentEntry>();
   #status: SimulationStatus = "not_started";
   #completedAtSimTime: number | null = null;
 
@@ -394,11 +454,6 @@ export class SimulationEngine {
         servedOrderIds: [],
         skippedOrderIds: [],
         pendingSkipOrderIds: [],
-        ownedOrderIds: new Set(
-          expanded.legs.flatMap((leg) =>
-            leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId],
-          ),
-        ),
       });
 
       for (const leg of expanded.legs) {
@@ -407,6 +462,23 @@ export class SimulationEngine {
     }
 
     this.#runtimes = Object.freeze(runtimes);
+
+    // M8.0: every known order is registered. Arrival orders of an initial
+    // route are assigned to that vehicle; every other known order is
+    // unassigned. An absent entry never means "unassigned".
+    for (const order of options.orders) {
+      this.#assignments.set(order.id, { state: "unassigned", vehicleId: null });
+    }
+    for (const runtime of runtimes) {
+      for (const leg of runtime.expanded.legs) {
+        if (leg.arrivalOrderId !== null) {
+          this.#assignments.set(leg.arrivalOrderId, {
+            state: "assigned",
+            vehicleId: runtime.vehicleId,
+          });
+        }
+      }
+    }
     this.#maxSteps = transitionBudget * 4 + 64;
   }
 
@@ -468,6 +540,205 @@ export class SimulationEngine {
   }
 
   /**
+   * The current assignment of every registered order, sorted by orderId
+   * (M8.0). Read only; for invariants and tests.
+   */
+  getOrderAssignments(): readonly OrderAssignment[] {
+    return Object.freeze(
+      [...this.#assignments.entries()]
+        .sort((a, b) => compareIds(a[0], b[0]))
+        .map(([orderId, entry]) =>
+          Object.freeze({ orderId, state: entry.state, vehicleId: entry.vehicleId }),
+        ),
+    );
+  }
+
+  /**
+   * Registers a new order as unassigned (M8.0; M10 uses it for created
+   * orders). Rejects an empty ID and an ID already registered in any state,
+   * cancelled included, so a cancelled ID is never reused.
+   */
+  registerOrder(orderId: string): OrderAssignmentResult {
+    if (typeof orderId !== "string" || orderId.length === 0) {
+      return assignmentFailure("INVALID_ORDER_ID", `Invalid order ID: ${String(orderId)}`);
+    }
+    if (this.#assignments.has(orderId)) {
+      return assignmentFailure(
+        "ORDER_ALREADY_REGISTERED",
+        `Order ${orderId} is already registered`,
+      );
+    }
+    this.#assignments.set(orderId, { state: "unassigned", vehicleId: null });
+    return Object.freeze({ ok: true });
+  }
+
+  /**
+   * Gives up a held order (M8.0): the order must be assigned to this vehicle,
+   * not served by it, and not on its route ahead (it was dropped by a plan
+   * replacement, i.e. held as UNREACHABLE). It becomes unassigned. A stop
+   * still on the route, committed or not, can never be released; it must be
+   * removed by a plan first. The staleness guards of plan replacement apply,
+   * except that a completed vehicle may release what it still holds.
+   */
+  releaseOrder(request: OrderReleaseRequest): OrderAssignmentResult {
+    if (this.#status !== "running") {
+      return assignmentFailure(
+        "NOT_RUNNING",
+        `Orders can only be released while the simulation is running (status: ${this.#status})`,
+      );
+    }
+
+    const guarded = this.#guard(request, true);
+    if (!guarded.ok) {
+      return assignmentFailure(
+        guarded.reason === "VEHICLE_COMPLETED" ? "UNKNOWN_VEHICLE" : guarded.reason,
+        guarded.detail,
+      );
+    }
+    const { runtime } = guarded;
+
+    const entry = this.#assignments.get(request.orderId);
+    if (entry === undefined) {
+      return assignmentFailure("UNKNOWN_ORDER", `Order ${request.orderId} is not registered`);
+    }
+    if (entry.state === "cancelled") {
+      return assignmentFailure("ORDER_CANCELLED", `Order ${request.orderId} is cancelled`);
+    }
+    if (entry.state !== "assigned" || entry.vehicleId !== runtime.vehicleId) {
+      return assignmentFailure(
+        "ORDER_NOT_ASSIGNED_TO_VEHICLE",
+        `Order ${request.orderId} is not assigned to vehicle ${runtime.vehicleId}`,
+      );
+    }
+    if (runtime.servedOrderIds.includes(request.orderId)) {
+      return assignmentFailure(
+        "ORDER_ALREADY_SERVED",
+        `Order ${request.orderId} was served by vehicle ${runtime.vehicleId}`,
+      );
+    }
+    if (aheadOrderIds(runtime).has(request.orderId)) {
+      return assignmentFailure(
+        "ORDER_STILL_ON_ROUTE",
+        `Order ${request.orderId} is still on the route of vehicle ${runtime.vehicleId}`,
+      );
+    }
+
+    this.#assignments.set(request.orderId, { state: "unassigned", vehicleId: null });
+    return Object.freeze({ ok: true });
+  }
+
+  /**
+   * Cancels an order that is on no route ahead (M8.0): unassigned, or held
+   * by its vehicle. It becomes `cancelled` (terminal). An order still on a
+   * route must be cancelled with cancelStopService or with a plan
+   * replacement's cancelledOrderIds instead (ORDER_STILL_ON_ROUTE); a served
+   * order cannot be cancelled. Cancelling a cancelled order is an idempotent
+   * no-op. Touches no route, so no staleness guard is needed.
+   */
+  cancelOrder(orderId: string): OrderAssignmentResult {
+    const entry = this.#assignments.get(orderId);
+    if (entry === undefined) {
+      return assignmentFailure("UNKNOWN_ORDER", `Order ${orderId} is not registered`);
+    }
+    if (entry.state === "cancelled") {
+      return Object.freeze({ ok: true });
+    }
+    for (const runtime of this.#runtimes) {
+      if (runtime.servedOrderIds.includes(orderId)) {
+        return assignmentFailure(
+          "ORDER_ALREADY_SERVED",
+          `Order ${orderId} was served by vehicle ${runtime.vehicleId}`,
+        );
+      }
+      if (aheadOrderIds(runtime).has(orderId)) {
+        return assignmentFailure(
+          "ORDER_STILL_ON_ROUTE",
+          `Order ${orderId} is still on the route of vehicle ${runtime.vehicleId}`,
+        );
+      }
+    }
+    this.#assignments.set(orderId, { state: "cancelled", vehicleId: null });
+    return Object.freeze({ ok: true });
+  }
+
+  /**
+   * Plan-mode assignment check (M8.0). Every order the new route serves from
+   * the boundary on must be assigned to this vehicle or unassigned (claimed
+   * on commit); a cancelled one is allowed only if it stays a pending skip of
+   * this vehicle. Every order in `cancelling` must be absent from the new
+   * route and assigned to this vehicle, or already cancelled (no-op).
+   */
+  #checkPlanAssignments(
+    runtime: VehicleRuntime,
+    next: ExpandedRoute,
+    boundaryLegIndex: number,
+    cancelling: readonly string[],
+  ):
+    | { readonly ok: true; readonly claimed: readonly string[] }
+    | {
+        readonly ok: false;
+        readonly reason: RouteReplacementFailureReason;
+        readonly detail: string;
+      } {
+    const claimed: string[] = [];
+    for (const leg of next.legs.slice(boundaryLegIndex)) {
+      const orderId = leg.arrivalOrderId;
+      if (orderId === null) {
+        continue;
+      }
+      const entry = this.#assignments.get(orderId);
+      if (entry === undefined) {
+        return { ok: false, reason: "UNKNOWN_ORDER", detail: `Order ${orderId} is not registered` };
+      }
+      if (entry.state === "cancelled") {
+        if (runtime.pendingSkipOrderIds.includes(orderId)) {
+          continue;
+        }
+        return { ok: false, reason: "ORDER_CANCELLED", detail: `Order ${orderId} is cancelled` };
+      }
+      if (entry.state === "assigned" && entry.vehicleId !== runtime.vehicleId) {
+        return {
+          ok: false,
+          reason: "ORDER_ASSIGNED_ELSEWHERE",
+          detail: `Order ${orderId} is assigned to vehicle ${String(entry.vehicleId)}`,
+        };
+      }
+      if (entry.state === "unassigned") {
+        claimed.push(orderId);
+      }
+    }
+
+    const onNewRoute = new Set(
+      next.legs.flatMap((leg) => (leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId])),
+    );
+    for (const orderId of cancelling) {
+      const entry = this.#assignments.get(orderId);
+      if (entry === undefined) {
+        return { ok: false, reason: "UNKNOWN_ORDER", detail: `Order ${orderId} is not registered` };
+      }
+      if (onNewRoute.has(orderId)) {
+        return {
+          ok: false,
+          reason: "INVALID_ROUTE",
+          detail: `Order ${orderId} is listed for cancellation but stays on the route`,
+        };
+      }
+      if (entry.state === "cancelled") {
+        continue;
+      }
+      if (entry.state !== "assigned" || entry.vehicleId !== runtime.vehicleId) {
+        return {
+          ok: false,
+          reason: "ORDER_ASSIGNED_ELSEWHERE",
+          detail: `Order ${orderId} to cancel is not assigned to vehicle ${runtime.vehicleId}`,
+        };
+      }
+    }
+
+    return { ok: true, claimed };
+  }
+
+  /**
    * Staleness guards shared by every plan-changing request: the vehicle
    * exists, the engine is at the planned simTime, still holds the planned
    * route object, and the vehicle state equals the planned one field by field.
@@ -489,9 +760,11 @@ export class SimulationEngine {
    * reached yet:
    *   - ORDER_NOT_ON_ROUTE    no leg of the route arrives at it;
    *   - ORDER_ALREADY_PASSED  its leg was already completed (served or skipped);
-   *   - ORDER_IN_SERVICE      the vehicle is servicing it right now;
-   *   - ALREADY_CANCELLED     its service is already pending cancellation.
-   * Nothing changes on any failure. A later plan replacement that removes the
+   *   - ORDER_IN_SERVICE      the vehicle is servicing it right now.
+   * A stop already pending a skip is an idempotent no-op. On success the
+   * order also becomes `cancelled` in the assignment map, in the same
+   * operation (M8.0): a skip is always a cancellation. Nothing changes on any
+   * failure. A later plan replacement that removes the
    * order from the route also drops its pending skip.
    */
   cancelStopService(
@@ -536,26 +809,30 @@ export class SimulationEngine {
       );
     }
 
+    // Already pending a skip: idempotent no-op (M8.0), no state change.
     if (runtime.pendingSkipOrderIds.includes(request.orderId)) {
-      return cancellationFailure(
-        "ALREADY_CANCELLED",
-        `The service of order ${request.orderId} is already cancelled`,
-      );
+      return Object.freeze({ ok: true });
     }
 
+    // One engine operation (M8.0): the pending skip and the terminal
+    // cancelled state are committed together.
     runtime.pendingSkipOrderIds = [
       ...runtime.pendingSkipOrderIds,
       request.orderId,
     ];
+    this.#assignments.set(request.orderId, { state: "cancelled", vehicleId: null });
     return Object.freeze({ ok: true });
   }
 
-  #guard(request: {
-    readonly vehicleId: string;
-    readonly expectedSimTime: number;
-    readonly expectedRoute: ExpandedRoute;
-    readonly expectedVehicleState: VehicleSimulationState;
-  }):
+  #guard(
+    request: {
+      readonly vehicleId: string;
+      readonly expectedSimTime: number;
+      readonly expectedRoute: ExpandedRoute;
+      readonly expectedVehicleState: VehicleSimulationState;
+    },
+    allowCompleted = false,
+  ):
     | {
         readonly ok: true;
         readonly runtime: VehicleRuntime;
@@ -604,7 +881,7 @@ export class SimulationEngine {
       };
     }
 
-    if (runtime.phase === "completed") {
+    if (runtime.phase === "completed" && !allowCompleted) {
       return {
         ok: false,
         reason: "VEHICLE_COMPLETED",
@@ -661,10 +938,39 @@ export class SimulationEngine {
             request.newRoute,
             boundary,
             this.#graph,
-            runtime.ownedOrderIds,
           );
     if (problem !== null) {
       return replacementFailure("INVALID_ROUTE", problem);
+    }
+
+    const cancelling = [...new Set(request.cancelledOrderIds ?? [])];
+    if (mode === "path" && cancelling.length > 0) {
+      return replacementFailure(
+        "INVALID_ROUTE",
+        "cancelledOrderIds is only accepted by replaceCommittedPlan",
+      );
+    }
+    let claimed: readonly string[] = [];
+    if (mode === "plan") {
+      const assignment = this.#checkPlanAssignments(
+        runtime,
+        request.newRoute,
+        boundary.legIndex,
+        cancelling,
+      );
+      if (!assignment.ok) {
+        return replacementFailure(assignment.reason, assignment.detail);
+      }
+      claimed = assignment.claimed;
+    }
+
+    // Everything is validated: commit the route and the assignment changes
+    // together (M8.0, one engine operation).
+    for (const orderId of claimed) {
+      this.#assignments.set(orderId, { state: "assigned", vehicleId: runtime.vehicleId });
+    }
+    for (const orderId of cancelling) {
+      this.#assignments.set(orderId, { state: "cancelled", vehicleId: null });
     }
 
     const committed = freezeExpandedRoute(request.newRoute);
@@ -1436,6 +1742,29 @@ export class SimulationEngine {
   }
 }
 
+function assignmentFailure(
+  reason: OrderAssignmentFailureReason,
+  detail: string,
+): OrderAssignmentResult {
+  return Object.freeze({ ok: false, reason, detail });
+}
+
+/**
+ * Arrival orders of the legs a vehicle has not passed: from its current leg
+ * on (while servicing, the order being serviced is included). None once the
+ * vehicle has completed its route.
+ */
+function aheadOrderIds(runtime: VehicleRuntime): ReadonlySet<string> {
+  if (runtime.phase === "completed") {
+    return new Set();
+  }
+  return new Set(
+    runtime.expanded.legs
+      .slice(runtime.legIndex)
+      .flatMap((leg) => (leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId])),
+  );
+}
+
 function cancellationFailure(
   reason: StopServiceCancellationFailureReason,
   detail: string,
@@ -1611,7 +1940,6 @@ function checkPlanReplacement(
   next: ExpandedRoute,
   boundary: RouteEdgePosition,
   graph: RoadGraph,
-  ownedOrderIds: ReadonlySet<string>,
 ): string | null {
   if (
     next.routeId !== current.routeId ||
@@ -1710,9 +2038,6 @@ function checkPlanReplacement(
       }
       if (served.has(orderId) || remaining.has(orderId)) {
         return `${label} serves order ${orderId} a second time`;
-      }
-      if (!ownedOrderIds.has(orderId)) {
-        return `${label} serves order ${orderId}, which this vehicle never carried`;
       }
       remaining.add(orderId);
     }
