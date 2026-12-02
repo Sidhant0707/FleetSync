@@ -1,7 +1,9 @@
+import { planFallback } from "./fallbackPlanner.js";
 import { checkFleetInvariants } from "./fleetInvariants.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute, RouteLeg, RouteLegKind } from "./routeExpansion.js";
 import { resolveRepairBoundary } from "./routeRepair.js";
+import type { SequenceLimits, SequenceScore } from "./sequenceOptimizer.js";
 import { shortestPath } from "./shortestPath.js";
 import type {
   OrderAssignment,
@@ -326,4 +328,169 @@ function failure(reason: "INCONSISTENT_INPUT" | "ORDER_NOT_UNASSIGNED", detail: 
 
 function compareIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Mode B (M8.3): per-vehicle re-plan with the order added
+// ---------------------------------------------------------------------------
+
+/**
+ * Mode B for ONE unassigned order (design v2.3): when mode C finds no
+ * position, every eligible vehicle (not completed, capacity for the order,
+ * something modifiable left) is re-planned with `planFallback` (warm start,
+ * bounded) with the order added as its only extra stop. Per-vehicle
+ * re-sequencing only (Q4): no other order moves between vehicles.
+ *
+ * A vehicle's result counts only if it is a re-plan that serves the order
+ * and drops and removes nothing (the insertion must not turn into a repair
+ * that strands another order). The vehicle's own UNREACHABLE orders are not
+ * offered, and cancelled orders are not excluded, so a pending skip stays
+ * where it is.
+ *
+ * Vehicles are compared by the extra cost the order adds:
+ *   delta = cost of the new remaining tour (from the decision node)
+ *         - cost of the current remaining route's actual edges at current
+ *           weights (from the boundary position; closed edges at base weight)
+ * which is the same quantity mode C prices. Ties by vehicle ID.
+ */
+export interface ModeBInput extends InsertionInput, SequenceLimits {}
+
+export type ModeBPlan =
+  | {
+      readonly kind: "replanned";
+      readonly orderId: string;
+      readonly vehicleId: string;
+      readonly routeId: string;
+      readonly delta: number;
+      readonly fromVersion: number;
+      readonly toVersion: number;
+      readonly route: ExpandedRoute;
+      /** Remaining orders of the vehicle in their new order, the new one included. */
+      readonly sequence: readonly string[];
+      readonly score: SequenceScore;
+      readonly evaluations: number;
+      readonly limitReached: boolean;
+      readonly expectedSimTime: number;
+      readonly expectedRoute: ExpandedRoute;
+      readonly expectedVehicleState: VehicleSimulationState;
+      readonly candidates: readonly ModeBCandidate[];
+    }
+  | { readonly kind: "no_feasible_plan"; readonly orderId: string };
+
+export interface ModeBCandidate {
+  readonly vehicleId: string;
+  readonly delta: number;
+}
+
+export type ModeBResult =
+  | { readonly ok: true; readonly plan: ModeBPlan }
+  | {
+      readonly ok: false;
+      readonly reason: "INCONSISTENT_INPUT" | "ORDER_NOT_UNASSIGNED";
+      readonly detail: string;
+    };
+
+export function planInsertionModeB(input: ModeBInput): ModeBResult {
+  const { snapshot, graph, orderId } = input;
+  const entry = input.assignments.find((a) => a.orderId === orderId);
+  if (entry === undefined || entry.state !== "unassigned") {
+    return Object.freeze({
+      ok: false,
+      reason: "ORDER_NOT_UNASSIGNED",
+      detail: `Order ${orderId} is ${entry === undefined ? "not registered" : entry.state}`,
+    });
+  }
+  const order = input.orders.find((o) => o.id === orderId);
+  if (order === undefined || !graph.hasNode(order.nodeId)) {
+    return Object.freeze({ ok: false, reason: "INCONSISTENT_INPUT", detail: `Order ${orderId} is unknown or not on the graph` });
+  }
+
+  const demandOf = (id: string): number => input.orders.find((o) => o.id === id)?.demand ?? 0;
+  const assignedDemand = new Map<string, number>();
+  for (const a of input.assignments) {
+    if (a.state === "assigned" && a.vehicleId !== null) {
+      assignedDemand.set(a.vehicleId, (assignedDemand.get(a.vehicleId) ?? 0) + demandOf(a.orderId));
+    }
+  }
+
+  interface Option {
+    readonly vehicleId: string;
+    readonly delta: number;
+    readonly plan: Extract<ReturnType<typeof planFallback>, { ok: true }>["plan"] & { kind: "replanned" };
+  }
+  const options: Option[] = [];
+
+  for (const vehicleId of input.vehicles.map((v) => v.id).sort(compareIds)) {
+    const vehicle = input.vehicles.find((v) => v.id === vehicleId);
+    const route = snapshot.routes.find((r) => r.vehicleId === vehicleId);
+    const state = snapshot.vehicleStates.find((s) => s.vehicleId === vehicleId);
+    if (vehicle === undefined || route === undefined || state === undefined || state.phase === "completed") {
+      continue;
+    }
+    if ((assignedDemand.get(vehicleId) ?? 0) + order.demand > vehicle.capacity) {
+      continue;
+    }
+    const result = planFallback({
+      snapshot,
+      graph,
+      orders: input.orders,
+      vehicles: input.vehicles,
+      vehicleId,
+      heldOrderIds: [orderId],
+      ...(input.moves === undefined ? {} : { moves: input.moves }),
+      ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
+      ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),
+    });
+    if (!result.ok) {
+      return Object.freeze({ ok: false, reason: "INCONSISTENT_INPUT", detail: result.detail });
+    }
+    const plan = result.plan;
+    if (
+      plan.kind !== "replanned" ||
+      !plan.reinserted.includes(orderId) ||
+      plan.dropped.length > 0 ||
+      plan.removed.length > 0
+    ) {
+      continue;
+    }
+    const boundary = resolveRepairBoundary(route, state, graph);
+    if (!boundary.ok || boundary.boundary === null) {
+      continue; // cannot happen after a re-plan; kept as a guard
+    }
+    const b = boundary.boundary.modifiableFrom.legIndex;
+    const kept = boundary.boundary.modifiableFrom.edgeIndexInLeg;
+    const current = route.legs
+      .slice(b)
+      .flatMap((leg) => (leg.legIndex === b ? leg.edgeIds.slice(kept) : leg.edgeIds))
+      .reduce((sum, id) => sum + estimate(graph.getEdge(id)), 0);
+    options.push({ vehicleId, delta: plan.score.cost - current, plan });
+  }
+
+  options.sort((x, y) => x.delta - y.delta || compareIds(x.vehicleId, y.vehicleId));
+  const best = options[0];
+  if (best === undefined) {
+    return Object.freeze({ ok: true, plan: Object.freeze({ kind: "no_feasible_plan", orderId }) });
+  }
+  const p = best.plan;
+  return Object.freeze({
+    ok: true,
+    plan: Object.freeze({
+      kind: "replanned",
+      orderId,
+      vehicleId: best.vehicleId,
+      routeId: p.routeId,
+      delta: best.delta,
+      fromVersion: p.fromVersion,
+      toVersion: p.toVersion,
+      route: p.route,
+      sequence: p.sequence,
+      score: p.score,
+      evaluations: p.evaluations,
+      limitReached: p.limitReached,
+      expectedSimTime: p.expectedSimTime,
+      expectedRoute: p.expectedRoute,
+      expectedVehicleState: p.expectedVehicleState,
+      candidates: Object.freeze(options.map((o) => Object.freeze({ vehicleId: o.vehicleId, delta: o.delta }))),
+    }),
+  });
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { checkFleetInvariants } from "./fleetInvariants.js";
-import { planInsertion, type InsertionInput, type InsertionPlan } from "./insertionPlanner.js";
+import { planInsertion, planInsertionModeB, type InsertionInput, type InsertionPlan, type ModeBPlan } from "./insertionPlanner.js";
 import { RoadGraph } from "./RoadGraph.js";
 import { SimulationEngine } from "./simulation.js";
 import type { Order, Route, RouteStop, Vehicle } from "./types.js";
@@ -57,8 +57,9 @@ interface World {
  * v1 serves A, B: legs D-A, A-B, B-D. v2 serves C: legs D-A-C (8), C-D.
  * E (at X) and Q (at the isolated node W) are unassigned.
  */
-function worldG(vehicles = [vehicle("v1"), vehicle("v2")]): World {
+function worldG(vehicles = [vehicle("v1"), vehicle("v2")], extra?: (graph: RoadGraph) => void): World {
   const graph = graphG();
+  extra?.(graph);
   const orders = [order("A", "A"), order("B", "B"), order("C", "C"), order("E", "X"), order("Q", "W")];
   const engine = new SimulationEngine({
     graph,
@@ -327,5 +328,218 @@ describe("planInsertion: no position and inputs (M8.2)", () => {
     expect(JSON.stringify(planInsertion(input))).toBe(JSON.stringify(planInsertion(input)));
     expect(JSON.stringify(input.snapshot)).toBe(before);
     expect(w.engine.getOrderAssignments().find((a) => a.orderId === "E")?.state).toBe("unassigned");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// mode B (M8.3)
+// ---------------------------------------------------------------------------
+
+type Replanned = Extract<ModeBPlan, { kind: "replanned" }>;
+
+function modeB(w: World, orderId: string): ModeBPlan {
+  const result = planInsertionModeB(inputFor(w, orderId));
+  if (!result.ok) {
+    throw new Error(`expected a mode B result: ${JSON.stringify(result)}`);
+  }
+  return result.plan;
+}
+
+function replanned(w: World, orderId: string): Replanned {
+  const plan = modeB(w, orderId);
+  if (plan.kind !== "replanned") {
+    throw new Error(`expected a re-plan: ${JSON.stringify(plan)}`);
+  }
+  return plan;
+}
+
+function commitB(w: World, p: Replanned): void {
+  const result = w.engine.replaceCommittedPlan({
+    vehicleId: p.vehicleId,
+    expectedSimTime: p.expectedSimTime,
+    expectedRoute: p.expectedRoute,
+    expectedVehicleState: p.expectedVehicleState,
+    newRoute: p.route,
+  });
+  expect(result.ok, result.ok ? "" : result.detail).toBe(true);
+}
+
+/**
+ * Graph H: D -> P (1), P -> Q (1), Q -> D (1), P -> S (2), S -> Q (2),
+ * Q -> T (1), T -> D (1). v1 serves P, Q (legs D-P, P-Q, Q-D); O (at T) is
+ * unassigned.
+ */
+function worldH(extra?: (graph: RoadGraph) => void): World {
+  const graph = new RoadGraph();
+  ["D", "P", "Q", "S", "T", "W"].forEach((id) => addNode(graph, id));
+  addEdge(graph, "D", "P", 1);
+  addEdge(graph, "P", "Q", 1);
+  addEdge(graph, "Q", "D", 1);
+  addEdge(graph, "P", "S", 2);
+  addEdge(graph, "S", "Q", 2);
+  addEdge(graph, "Q", "T", 1);
+  addEdge(graph, "T", "D", 1);
+  extra?.(graph);
+  // U sits at the isolated node W.
+  const orders = [order("P", "P"), order("Q", "Q"), order("O", "T"), order("U", "W")];
+  const vehicles = [vehicle("v1")];
+  const engine = new SimulationEngine({
+    graph,
+    depot: { id: "d1", name: "Depot", nodeId: "D" },
+    routes: [route("v1", "P", "Q")],
+    orders,
+    vehicles,
+    closedEdgePolicy: "block",
+  });
+  engine.start();
+  return { graph, engine, orders, vehicles };
+}
+
+describe("planInsertionModeB: per-vehicle re-plan with the order added (M8.3)", () => {
+  it("serves an order mode C cannot place, re-planning one vehicle around two closed legs", () => {
+    const w = worldH();
+    w.graph.closeEdge("P-Q");
+    w.graph.closeEdge("Q-D");
+    // Every single-leg insertion keeps the other closed leg: mode C refuses all.
+    expect(planInsertion(inputFor(w, "O"))).toMatchObject({ ok: true, plan: { kind: "no_feasible_position" } });
+
+    const p = replanned(w, "O");
+    // From P: P-S-Q (4), Q-T (1), T-D (1) = 6, minus the current P-Q + Q-D at
+    // base weight (closed) = 2.
+    expect(p).toMatchObject({ vehicleId: "v1", delta: 4, sequence: ["Q", "O"], fromVersion: 1, toVersion: 2 });
+    expect(p.route.legs.map((l) => [l.arrivalOrderId, l.edgeIds])).toEqual([
+      ["P", ["D-P"]],
+      ["Q", ["P-S", "S-Q"]],
+      ["O", ["Q-T"]],
+      [null, ["T-D"]],
+    ]);
+
+    commitB(w, p);
+    expect(w.engine.getOrderAssignments().find((a) => a.orderId === "O")).toMatchObject({ state: "assigned", vehicleId: "v1" });
+    runChecked(w, 30);
+    expect(w.engine.getState().deliveries.map((d) => d.orderId)).toEqual(["P", "Q", "O"]);
+  });
+
+  it("compares vehicles by the extra cost of the order, not by their whole remaining tour", () => {
+    // Extra edge B -> X (1). v2's kept C-D becomes 10 (its tour still uses it).
+    const w = worldG(undefined, (g) => addEdge(g, "B", "X", 1));
+    w.graph.setTravelTimeMultiplier("C-D", 2);
+    const p = replanned(w, "E");
+    // v1 from A: A-B-X-D = 8 vs current A-B + B-D = 7 -> +1.
+    // v2 from A: A-C-X-D = 9 vs current A-C + C-D = 13 -> -4.
+    // By whole tour v1 (8) would beat v2 (9).
+    expect(p.candidates).toEqual([
+      { vehicleId: "v2", delta: -4 },
+      { vehicleId: "v1", delta: 1 },
+    ]);
+    expect(p).toMatchObject({ vehicleId: "v2", sequence: ["C", "E"] });
+    commitB(w, p);
+    runChecked(w, 40);
+    expect(w.engine.getState().deliveries.map((d) => [d.orderId, d.vehicleId])).toContainEqual(["E", "v2"]);
+  });
+
+  it("breaks a tie by vehicle ID", () => {
+    // v1: A-B-X-D 8 vs 7 (+1); v2: A-C-X-D 9 vs A-C-D 8 (+1).
+    const w = worldG(undefined, (g) => addEdge(g, "B", "X", 1));
+    expect(replanned(w, "E").candidates).toEqual([
+      { vehicleId: "v1", delta: 1 },
+      { vehicleId: "v2", delta: 1 },
+    ]);
+    expect(replanned(w, "E").vehicleId).toBe("v1");
+  });
+
+  it("refuses a re-plan that would drop another order", () => {
+    // S-Q also closed: Q cannot be reached any more; T can (P -> T).
+    const w = worldH((g) => addEdge(g, "P", "T", 5));
+    w.graph.closeEdge("P-Q");
+    w.graph.closeEdge("Q-D");
+    w.graph.closeEdge("S-Q");
+    expect(modeB(w, "O")).toEqual({ kind: "no_feasible_plan", orderId: "O" });
+  });
+
+  it("does not count a re-plan that repairs the vehicle but cannot serve the order", () => {
+    // v1 needs a re-plan anyway (two closed legs), but U cannot be reached.
+    const w = worldH();
+    w.graph.closeEdge("P-Q");
+    w.graph.closeEdge("Q-D");
+    expect(modeB(w, "U")).toEqual({ kind: "no_feasible_plan", orderId: "U" });
+  });
+
+  it("counts orders the vehicle holds off its route against its capacity (engine map)", () => {
+    // v2 (capacity 2) serves C and G (at X); G is then taken off its route
+    // without a cancellation, so v2 still holds it: C + G = 2, no room for E.
+    const graph = graphG();
+    addEdge(graph, "B", "X", 1);
+    const orders = [order("A", "A"), order("B", "B"), order("C", "C"), order("E", "X"), order("G", "X")];
+    const vehicles = [vehicle("v1"), vehicle("v2", 2)];
+    const engine = new SimulationEngine({
+      graph,
+      depot: { id: "d1", name: "Depot", nodeId: "D" },
+      routes: [route("v1", "A", "B"), route("v2", "C", "G")],
+      orders,
+      vehicles,
+      closedEdgePolicy: "block",
+    });
+    engine.start();
+    const snapshot = engine.getRouteProgressSnapshot();
+    const v2 = snapshot.routes.find((r) => r.vehicleId === "v2");
+    const state = snapshot.vehicleStates.find((st) => st.vehicleId === "v2");
+    if (v2 === undefined || state === undefined) {
+      throw new Error("no v2");
+    }
+    const withoutG = {
+      ...v2,
+      version: v2.version + 1,
+      legs: [
+        { ...(v2.legs[0] as (typeof v2.legs)[number]) },
+        { ...(v2.legs[1] as (typeof v2.legs)[number]), toNodeId: "D", arrivalOrderId: null, arrivalSequenceNo: null, kind: "stop_to_depot" as const, edgeIds: ["C-D"], duration: 5 },
+      ],
+      totalTravelTime: 13,
+    };
+    const dropped = engine.replaceCommittedPlan({
+      vehicleId: "v2",
+      expectedSimTime: snapshot.simTime,
+      expectedRoute: v2,
+      expectedVehicleState: state,
+      newRoute: withoutG,
+    });
+    expect(dropped.ok, dropped.ok ? "" : dropped.detail).toBe(true);
+    expect(engine.getOrderAssignments().find((a) => a.orderId === "G")).toMatchObject({ state: "assigned", vehicleId: "v2" });
+
+    const w = { graph, engine, orders, vehicles };
+    graph.setTravelTimeMultiplier("C-D", 2); // v2 would otherwise win (-4)
+    expect(replanned(w, "E").candidates).toEqual([{ vehicleId: "v1", delta: 1 }]);
+    expect(inserted(w, "E").candidates.every((c) => c.vehicleId === "v1")).toBe(true);
+  });
+
+  it("respects capacity and skips vehicles with nothing modifiable", () => {
+    const full = worldG([vehicle("v1"), vehicle("v2", 1)], (g) => addEdge(g, "B", "X", 1));
+    full.graph.setTravelTimeMultiplier("C-D", 2);
+    expect(replanned(full, "E").candidates).toEqual([{ vehicleId: "v1", delta: 1 }]);
+
+    const late = worldG();
+    late.engine.advanceTo(12.5); // v1 completed; v2 on its final edge home
+    expect(modeB(late, "E")).toEqual({ kind: "no_feasible_plan", orderId: "E" });
+  });
+
+  it("reports no plan for an unreachable order and refuses orders that are not unassigned", () => {
+    const w = worldG();
+    expect(modeB(w, "Q")).toEqual({ kind: "no_feasible_plan", orderId: "Q" });
+    expect(planInsertionModeB(inputFor(w, "A"))).toMatchObject({ ok: false, reason: "ORDER_NOT_UNASSIGNED" });
+    w.engine.cancelOrder("E");
+    expect(planInsertionModeB(inputFor(w, "E"))).toMatchObject({ ok: false, reason: "ORDER_NOT_UNASSIGNED" });
+  });
+
+  it("passes the search limits through and is pure", () => {
+    const w = worldH();
+    w.graph.closeEdge("P-Q");
+    w.graph.closeEdge("Q-D");
+    const input = { ...inputFor(w, "O"), maxEvaluations: 1 };
+    const before = JSON.stringify(input.snapshot);
+    const result = planInsertionModeB(input);
+    expect(result).toMatchObject({ ok: true, plan: { kind: "replanned", limitReached: true } });
+    expect(JSON.stringify(planInsertionModeB(input))).toBe(JSON.stringify(result));
+    expect(JSON.stringify(input.snapshot)).toBe(before);
+    expect(w.engine.getOrderAssignments().find((a) => a.orderId === "O")?.state).toBe("unassigned");
   });
 });
