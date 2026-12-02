@@ -4,6 +4,7 @@ import {
   checkFleetInvariants,
   type FleetInvariantReport,
 } from "./fleetInvariants.js";
+import { planInsertion, planInsertionModeB } from "./insertionPlanner.js";
 import type { OperationalEvent } from "./operationalEvents.js";
 import { withDerivedStatuses } from "./orderStatus.js";
 import {
@@ -72,9 +73,24 @@ import type { Order, Vehicle } from "./types.js";
  * Every fallback run for any other event also excludes cancelled orders, so
  * a cancelled order is never planned again.
  *
+ * Reassignment (M8.4, design v2.3): the orchestrator keeps an unassigned
+ * pool (orders assigned to no vehicle in the engine). Every change of where
+ * an order lives is one transaction of at most one engine operation plus
+ * bookkeeping that cannot fail; a refused operation changes neither side.
+ *   T1 drop     a re-plan takes the order off vehicle A's route; A holds it.
+ *   T2 release  with unreachablePolicy "reassign", A releases a dropped
+ *               order (engine releaseOrder): held -> unassigned pool.
+ *   T3 insert   pool order -> vehicle B: mode C (cheapest single-leg
+ *               insertion), else mode B (per-vehicle re-plan with the order).
+ * The insertion pass runs at the end of every applied event while the pool
+ * is non-empty, one order at a time (ascending ID) on a fresh snapshot. With
+ * the default policy "keep_with_vehicle" dropped orders stay with their
+ * vehicle as before, and with an empty pool nothing changes.
+ *
  * After every applied event the whole committed plan is checked with
  * checkFleetInvariants, including ORDER_STATUS against the engine's delivery
- * records, and the report is returned with the outcomes.
+ * records and ASSIGNMENT_CONSISTENCY against the engine map and both pools,
+ * and the report is returned with the outcomes.
  */
 
 export interface OperationalEventOrchestratorOptions {
@@ -83,7 +99,53 @@ export interface OperationalEventOrchestratorOptions {
   readonly graph: RoadGraph;
   readonly orders: readonly Order[];
   readonly vehicles: readonly Vehicle[];
+  /**
+   * What happens to an order a re-plan drops (M8.4). "keep_with_vehicle"
+   * (default): it stays in the vehicle's UNREACHABLE pool, as before.
+   * "reassign": the vehicle releases it to the unassigned pool, from which
+   * any vehicle may take it.
+   */
+  readonly unreachablePolicy?: UnreachablePolicy;
 }
+
+export type UnreachablePolicy = "keep_with_vehicle" | "reassign";
+
+/** Per-order outcome of a T2 release or a T3 insertion (M8.4). */
+export type AssignmentOutcome =
+  | {
+      readonly orderId: string;
+      readonly kind: "released";
+      readonly fromVehicleId: string;
+    }
+  | {
+      readonly orderId: string;
+      readonly kind: "release_refused";
+      readonly vehicleId: string;
+      readonly reason: OrderAssignmentFailureReason;
+      readonly detail: string;
+    }
+  | {
+      readonly orderId: string;
+      readonly kind: "inserted";
+      readonly mode: "C" | "B";
+      readonly vehicleId: string;
+      readonly routeId: string;
+      readonly fromVersion: number;
+      readonly toVersion: number;
+      /** Extra cost of the order on the chosen vehicle. */
+      readonly delta: number;
+    }
+  | {
+      /** No vehicle can take it now; it stays in the unassigned pool. */
+      readonly orderId: string;
+      readonly kind: "still_unassigned";
+    }
+  | {
+      readonly orderId: string;
+      readonly kind: "insert_failed";
+      readonly reason: "INCONSISTENT_INPUT" | "ORDER_NOT_UNASSIGNED" | RouteReplacementFailureReason;
+      readonly detail: string;
+    };
 
 interface OutcomeBase {
   readonly vehicleId: string;
@@ -211,6 +273,10 @@ export type RepairReport =
       readonly fallbacks: readonly FallbackOutcome[];
       /** UNREACHABLE pool after this event, sorted by orderId. */
       readonly unreachableOrders: readonly UnreachableOrder[];
+      /** Releases and insertions (M8.4), in the order they were attempted. */
+      readonly assignments: readonly AssignmentOutcome[];
+      /** Unassigned pool after this event, sorted. */
+      readonly unassignedOrders: readonly string[];
       /** Fleet-wide hard-constraint check after this event. */
       readonly invariants: FleetInvariantReport;
       /** Engine events emitted by commits and retries, in order. */
@@ -222,6 +288,10 @@ export type RepairReport =
       readonly cancellation: CancellationOutcome;
       /** UNREACHABLE pool after this event, sorted by orderId. */
       readonly unreachableOrders: readonly UnreachableOrder[];
+      /** Releases and insertions (M8.4), in the order they were attempted. */
+      readonly assignments: readonly AssignmentOutcome[];
+      /** Unassigned pool after this event, sorted. */
+      readonly unassignedOrders: readonly string[];
       readonly invariants: FleetInvariantReport;
       /** Engine events emitted by the commit (e.g. a blocked vehicle resuming). */
       readonly simulationEvents: readonly SimulationEvent[];
@@ -251,6 +321,9 @@ export class OperationalEventOrchestrator {
   readonly #processor: OperationalEventProcessor;
   /** UNREACHABLE pool: orderId -> vehicle still carrying it. */
   readonly #held = new Map<string, string>();
+  /** Unassigned pool (M8.4): orders assigned to no vehicle in the engine. */
+  readonly #unassigned = new Set<string>();
+  readonly #policy: UnreachablePolicy;
 
   constructor(options: OperationalEventOrchestratorOptions) {
     if (options.engine.closedEdgePolicy !== "block") {
@@ -263,6 +336,18 @@ export class OperationalEventOrchestrator {
     this.#graph = options.graph;
     this.#vehicles = Object.freeze([...options.vehicles]);
     this.#processor = new OperationalEventProcessor(options);
+    this.#policy = options.unreachablePolicy ?? "keep_with_vehicle";
+    // Every registered order on no initial route starts in the pool.
+    for (const entry of this.#engine.getOrderAssignments()) {
+      if (entry.state === "unassigned") {
+        this.#unassigned.add(entry.orderId);
+      }
+    }
+  }
+
+  /** The unassigned pool, sorted. */
+  getUnassignedOrders(): readonly string[] {
+    return Object.freeze([...this.#unassigned].sort(compareIds));
   }
 
   /** The UNREACHABLE pool, sorted by orderId. */
@@ -412,11 +497,14 @@ export class OperationalEventOrchestrator {
       }
     }
 
+    const assignments: AssignmentOutcome[] = [];
     const fallbacks = this.#runFallbacks(
       outcomes,
       event.type === "road_reopened",
       simulationEvents,
+      assignments,
     );
+    this.#insertionPass(simulationEvents, assignments);
 
     const invariants = this.#checkInvariants();
 
@@ -425,6 +513,8 @@ export class OperationalEventOrchestrator {
       outcomes: Object.freeze(outcomes.map((outcome) => Object.freeze(outcome))),
       fallbacks,
       unreachableOrders: this.getUnreachableOrders(),
+      assignments: Object.freeze(assignments.map((a) => Object.freeze(a))),
+      unassignedOrders: this.getUnassignedOrders(),
       invariants,
       simulationEvents: Object.freeze(simulationEvents),
     });
@@ -439,6 +529,7 @@ export class OperationalEventOrchestrator {
     outcomes: readonly VehicleRepairOutcome[],
     reopened: boolean,
     simulationEvents: SimulationEvent[],
+    assignments: AssignmentOutcome[],
   ): readonly FallbackOutcome[] {
     const candidates = new Set<string>();
     for (const outcome of outcomes) {
@@ -520,9 +611,10 @@ export class OperationalEventOrchestrator {
         this.#held.delete(orderId);
       }
       for (const orderId of plan.dropped) {
-        this.#held.set(orderId, vehicleId);
+        this.#held.set(orderId, vehicleId); // T1 drop
       }
       simulationEvents.push(...committed.events);
+      this.#releaseDropped(plan.dropped, vehicleId, assignments);
       results.push({
         vehicleId,
         routeId,
@@ -546,6 +638,7 @@ export class OperationalEventOrchestrator {
    */
   #handleCancellation(orderId: string): RepairReport {
     const simulationEvents: SimulationEvent[] = [];
+    const assignments: AssignmentOutcome[] = [];
     // M8.1: the held set changes only after the engine accepted the
     // cancellation, so a refusal leaves both sides unchanged.
     const wasHeld = this.#held.has(orderId);
@@ -576,6 +669,7 @@ export class OperationalEventOrchestrator {
           const result = registered ? this.#engine.cancelOrder(orderId) : null;
           if (result === null || result.ok) {
             this.#held.delete(orderId);
+            this.#unassigned.delete(orderId);
             cancellation = { orderId, kind: "off_route", removedFromPool: wasHeld };
           } else {
             cancellation = { orderId, kind: "failed", reason: result.reason, detail: result.detail };
@@ -625,8 +719,9 @@ export class OperationalEventOrchestrator {
               this.#held.delete(id);
             }
             for (const id of f.dropped) {
-              this.#held.set(id, f.vehicleId);
+              this.#held.set(id, f.vehicleId); // T1 drop
             }
+            this.#releaseDropped(f.dropped, f.vehicleId, assignments);
             cancellation = {
               orderId,
               vehicleId: plan.vehicleId,
@@ -665,10 +760,15 @@ export class OperationalEventOrchestrator {
       }
     }
 
+    // A cancellation can free capacity: retry the pool.
+    this.#insertionPass(simulationEvents, assignments);
+
     return {
       status: "cancellation",
       cancellation: Object.freeze(cancellation),
       unreachableOrders: this.getUnreachableOrders(),
+      assignments: Object.freeze(assignments.map((a) => Object.freeze(a))),
+      unassignedOrders: this.getUnassignedOrders(),
       invariants: this.#checkInvariants(),
       simulationEvents: Object.freeze(simulationEvents),
     };
@@ -711,6 +811,112 @@ export class OperationalEventOrchestrator {
       : { orderId, kind: "failed", reason: skipped.reason, detail: `${detail}; ${skipped.detail}` };
   }
 
+  /**
+   * T2 release for orders just dropped by `vehicleId` (policy "reassign"
+   * only): one engine releaseOrder each, on a fresh snapshot; the order moves
+   * from the held set to the pool only when the engine accepted it.
+   */
+  #releaseDropped(
+    dropped: readonly string[],
+    vehicleId: string,
+    assignments: AssignmentOutcome[],
+  ): void {
+    if (this.#policy !== "reassign") {
+      return;
+    }
+    for (const orderId of dropped) {
+      const snapshot = this.#engine.getRouteProgressSnapshot();
+      const route = snapshot.routes.find((r) => r.vehicleId === vehicleId);
+      const state = snapshot.vehicleStates.find((st) => st.vehicleId === vehicleId);
+      if (route === undefined || state === undefined) {
+        assignments.push({ orderId, kind: "release_refused", vehicleId, reason: "UNKNOWN_VEHICLE", detail: `No route for ${vehicleId}` });
+        continue;
+      }
+      const released = this.#engine.releaseOrder({
+        vehicleId,
+        orderId,
+        expectedSimTime: snapshot.simTime,
+        expectedRoute: route,
+        expectedVehicleState: state,
+      });
+      if (!released.ok) {
+        assignments.push({ orderId, kind: "release_refused", vehicleId, reason: released.reason, detail: released.detail });
+        continue;
+      }
+      this.#held.delete(orderId);
+      this.#unassigned.add(orderId);
+      assignments.push({ orderId, kind: "released", fromVehicleId: vehicleId });
+    }
+  }
+
+  /**
+   * T3 for every pool order (ascending ID), each planned on a fresh snapshot
+   * after the previous one was committed: mode C, else mode B. A refused
+   * commit leaves the order in the pool.
+   */
+  #insertionPass(simulationEvents: SimulationEvent[], assignments: AssignmentOutcome[]): void {
+    for (const orderId of [...this.#unassigned].sort(compareIds)) {
+      const input = {
+        snapshot: this.#engine.getRouteProgressSnapshot(),
+        graph: this.#graph,
+        orders: this.#processor.getOrders(),
+        vehicles: this.#vehicles,
+        assignments: this.#engine.getOrderAssignments(),
+        orderId,
+      };
+      const c = planInsertion(input);
+      if (!c.ok) {
+        assignments.push({ orderId, kind: "insert_failed", reason: c.reason, detail: c.detail });
+        continue;
+      }
+      let plan:
+        | { mode: "C" | "B"; vehicleId: string; routeId: string; fromVersion: number; toVersion: number; delta: number;
+            expectedSimTime: number; expectedRoute: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["expectedRoute"];
+            expectedVehicleState: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["expectedVehicleState"];
+            route: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["newRoute"] }
+        | null = null;
+      if (c.plan.kind === "inserted") {
+        plan = { ...c.plan, mode: "C" };
+      } else {
+        const b = planInsertionModeB(input);
+        if (!b.ok) {
+          assignments.push({ orderId, kind: "insert_failed", reason: b.reason, detail: b.detail });
+          continue;
+        }
+        if (b.plan.kind === "replanned") {
+          plan = { ...b.plan, mode: "B" };
+        }
+      }
+      if (plan === null) {
+        assignments.push({ orderId, kind: "still_unassigned" });
+        continue;
+      }
+      const committed = this.#engine.replaceCommittedPlan({
+        vehicleId: plan.vehicleId,
+        expectedSimTime: plan.expectedSimTime,
+        expectedRoute: plan.expectedRoute,
+        expectedVehicleState: plan.expectedVehicleState,
+        newRoute: plan.route,
+      });
+      if (!committed.ok) {
+        assignments.push({ orderId, kind: "insert_failed", reason: committed.reason, detail: committed.detail });
+        continue;
+      }
+      this.#unassigned.delete(orderId);
+      simulationEvents.push(...committed.events);
+      assignments.push({
+        orderId,
+        kind: "inserted",
+        mode: plan.mode,
+        vehicleId: plan.vehicleId,
+        routeId: plan.routeId,
+        fromVersion: plan.fromVersion,
+        toVersion: plan.toVersion,
+        delta: plan.delta,
+      });
+    }
+  }
+
   #cancelledOrderIds(): readonly string[] {
     return this.#processor
       .getOrders()
@@ -725,6 +931,7 @@ export class OperationalEventOrchestrator {
       orders: this.#processor.getOrders(),
       vehicles: this.#vehicles,
       heldOrders: this.#held,
+      unassignedOrders: this.#unassigned,
       deliveries: this.#engine.getState().deliveries,
       assignments: this.#engine.getOrderAssignments(),
     });
@@ -739,4 +946,8 @@ function freezeResult(
     processing,
     repair: repair === null ? null : Object.freeze(repair),
   });
+}
+
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
