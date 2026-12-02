@@ -8,7 +8,8 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  * future, and are then applied identically to every strategy.
  *
  * Implemented scenario classes (breakdown and new-order scenarios, S3/S4,
- * need features that are deferred and are not evaluated):
+ * need features that are deferred and are not evaluated; S6 is new in M7.5
+ * and has no Notion ID of its own):
  *   S1_none            no disruption: quality baseline
  *   S2_closure         one future route edge closes at 25% of the makespan
  *   S2_multi_closure   three future route edges close at 20%, 35%, 50%
@@ -16,6 +17,12 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  *                      order becomes unreachable (exercises the fallback)
  *   S2_closure_reopen  one closure at 25%, reopened at 60%
  *   S2_retime          three future route edges become 3x slower at 25%
+ *   S6_cancellation    ceil(10% of orders) are cancelled at 25%, chosen from
+ *                      the orders the undisturbed run serves strictly after
+ *                      that instant (so each is still on a route then). With
+ *                      no service time no order is in service at an instant.
+ *                      Fewer eligible orders than required is an error: the
+ *                      disruption size never varies silently.
  */
 
 export const SCENARIOS = [
@@ -25,6 +32,7 @@ export const SCENARIOS = [
   "S2_isolation",
   "S2_closure_reopen",
   "S2_retime",
+  "S6_cancellation",
 ] as const;
 
 export type ScenarioId = (typeof SCENARIOS)[number];
@@ -34,6 +42,8 @@ export interface Baseline {
   readonly makespan: number;
   /** Every edge entry of the undisturbed run, in time order. */
   readonly entries: readonly { readonly simTime: number; readonly edgeId: string; readonly toNodeId: string }[];
+  /** When the undisturbed run served each order. */
+  readonly servedAt: ReadonlyMap<string, number>;
 }
 
 export function runBaseline(instance: BenchmarkInstance): Baseline {
@@ -55,7 +65,8 @@ export function runBaseline(instance: BenchmarkInstance): Baseline {
       ? [{ simTime: e.simTime, edgeId: e.edgeId, toNodeId: e.toNodeId }]
       : [],
   );
-  return { makespan: state.completedAtSimTime, entries };
+  const servedAt = new Map(state.deliveries.map((d) => [d.orderId, d.deliveredAtSimTime] as const));
+  return { makespan: state.completedAtSimTime, entries, servedAt };
 }
 
 export function buildScenario(
@@ -115,6 +126,28 @@ export function buildScenario(
         const edgeId = futureEdge(time);
         if (edgeId !== null) {
           events.push({ id: id(), type: "travel_time_changed", effectiveTime: time, edgeId, multiplier: 3 });
+        }
+      }
+      return events;
+    }
+
+    case "S6_cancellation": {
+      const time = at(0.25);
+      const count = Math.ceil(instance.orders.length * 0.1);
+      const eligible = instance.orders
+        .map((o) => o.id)
+        .filter((orderId) => (baseline.servedAt.get(orderId) ?? -1) > time)
+        .sort();
+      if (eligible.length < count) {
+        throw new Error(
+          `S6_cancellation needs ${String(count)} orders served after t=${String(time)}, but tier ${instance.tier} seed ${String(instance.seed)} has ${String(eligible.length)}`,
+        );
+      }
+      const events: OperationalEvent[] = [];
+      for (let k = 0; k < count; k++) {
+        const [orderId] = eligible.splice(Math.floor(random() * eligible.length), 1);
+        if (orderId !== undefined) {
+          events.push({ id: id(), type: "order_cancelled", effectiveTime: time, orderId });
         }
       }
       return events;

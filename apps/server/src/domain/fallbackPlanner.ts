@@ -65,6 +65,14 @@ export interface FallbackInput extends SequenceLimits {
    * is still reported as unchanged.
    */
   readonly churnGuard?: boolean;
+  /**
+   * Orders to take off the plan for good (cancelled orders, M7.3). They are
+   * never planned or held and never reported as dropped; the ones that were
+   * on the route are reported as `removed`. Removing an order is a change,
+   * so the churn guard never keeps a plan that still contains one. Default:
+   * none, which leaves every other behaviour unchanged.
+   */
+  readonly excludedOrderIds?: readonly string[];
 }
 
 interface FallbackBase {
@@ -87,6 +95,8 @@ export type FallbackPlan =
       readonly reinserted: readonly string[];
       /** Held orders that still cannot be served. */
       readonly stillHeld: readonly string[];
+      /** Excluded (cancelled) orders taken off the route; see excludedOrderIds. */
+      readonly removed: readonly string[];
       readonly initialScore: SequenceScore;
       readonly score: SequenceScore;
       readonly evaluations: number;
@@ -123,7 +133,10 @@ export function planFallback(input: FallbackInput): FallbackResult {
     routeId: route.routeId,
     routeVersion: route.version,
   };
-  const held = [...new Set(input.heldOrderIds)].sort(compareIds);
+  const excluded = new Set(input.excludedOrderIds ?? []);
+  const held = [...new Set(input.heldOrderIds)]
+    .filter((id) => !excluded.has(id))
+    .sort(compareIds);
 
   const onRoute = new Set(
     route.legs.flatMap((leg) => (leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId])),
@@ -147,9 +160,11 @@ export function planFallback(input: FallbackInput): FallbackResult {
   const kept = boundary.modifiableFrom.edgeIndexInLeg;
   const decision = boundary.decisionNodeId;
 
-  const remaining = route.legs
+  const remainingOnRoute = route.legs
     .slice(b)
     .flatMap((leg) => (leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId]));
+  const remaining = remainingOnRoute.filter((id) => !excluded.has(id));
+  const removed = remainingOnRoute.filter((id) => excluded.has(id));
 
   const stops: SequenceStop[] = [];
   for (const orderId of [...remaining, ...held]) {
@@ -194,6 +209,7 @@ export function planFallback(input: FallbackInput): FallbackResult {
   if (
     (input.churnGuard ?? true) &&
     reinserted.length === 0 &&
+    removed.length === 0 &&
     !suffixHasClosedEdge(route, b, kept, graph)
   ) {
     return ok({ ...base, kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE", stillHeld });
@@ -247,6 +263,7 @@ export function planFallback(input: FallbackInput): FallbackResult {
     dropped: Object.freeze(dropped),
     reinserted: Object.freeze(reinserted),
     stillHeld: Object.freeze(stillHeld),
+    removed: Object.freeze(removed),
     initialScore: sequence.initialScore,
     score: sequence.score,
     evaluations: sequence.evaluations,

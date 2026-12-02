@@ -292,6 +292,7 @@ export function toEventDto(
       };
 
     case "order.served":
+    case "order.skipped":
       return {
         ...base,
         vehicleId: event.vehicleId,

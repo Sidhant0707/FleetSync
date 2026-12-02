@@ -97,6 +97,67 @@ describe("buildScenario", () => {
   });
 });
 
+describe("S6_cancellation (M7.5)", () => {
+  it("cancels ceil(10%) distinct orders at 25% of the makespan, each served later in the undisturbed run", () => {
+    for (const [tier, seed] of [["A", 5], ["B", 2], ["C", 7]] as const) {
+      const instance = generateInstance(tier, seed);
+      const baseline = runBaseline(instance);
+      const events = buildScenario("S6_cancellation", instance, baseline);
+      const time = Math.max(1, Math.round(baseline.makespan * 0.25));
+
+      expect(events).toHaveLength(Math.ceil(instance.orders.length * 0.1));
+      const orderIds = events.map((e) => (e.type === "order_cancelled" ? e.orderId : ""));
+      expect(new Set(orderIds).size).toBe(events.length);
+      for (const event of events) {
+        expect(event).toMatchObject({ type: "order_cancelled", effectiveTime: time });
+        if (event.type === "order_cancelled") {
+          expect(baseline.servedAt.get(event.orderId)).toBeGreaterThan(time);
+        }
+      }
+    }
+  });
+
+  it("refuses to shrink the disruption when too few orders are eligible", () => {
+    const instance = generateInstance("A", 5);
+    const baseline = runBaseline(instance);
+    expect(() => buildScenario("S6_cancellation", instance, { ...baseline, servedAt: new Map() })).toThrow(
+      /S6_cancellation needs 2 orders/,
+    );
+  });
+
+  it("no-repair strategies still drive the whole route; repair strategies save travel; nobody delivers a cancelled order", () => {
+    const instance = generateInstance("B", 3);
+    const baseline = runBaseline(instance);
+    const events = buildScenario("S6_cancellation", instance, baseline);
+    const cancelled = new Set(events.map((e) => (e.type === "order_cancelled" ? e.orderId : "")));
+    const s1 = runStrategy("static_only", instance, [], { horizon: baseline.makespan * 6 });
+    const run = (strategy: (typeof STRATEGIES)[number]) =>
+      runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+
+    const so = run("static_only");
+    expect(so).toMatchObject({ cancelledOrders: cancelled.size, completed: true, invariantViolations: 0 });
+    expect(so.delivered).toBe(instance.orders.length - cancelled.size);
+    expect(so.totalTravelTime).toBe(s1.totalTravelTime);
+    expect(so.stopChurn).toBe(0);
+    expect(so.skippedStops).toBe(cancelled.size); // drove to every cancelled stop
+
+    const skippedByRepair: number[] = [];
+    for (const strategy of ["cold", "fleetsync"] as const) {
+      const m = run(strategy);
+      expect(m).toMatchObject({ cancelledOrders: cancelled.size, completed: true, invariantViolations: 0 });
+      expect(m.delivered).toBe(instance.orders.length - cancelled.size);
+      expect(m.totalTravelTime).toBeLessThan(so.totalTravelTime);
+      expect(m.affectingEvents).toBe(cancelled.size);
+      skippedByRepair.push(m.skippedStops);
+    }
+    // Both remove every modifiable cancelled stop, so both skip exactly the
+    // committed ones (the vehicle was on the final edge into them).
+    expect(skippedByRepair[0]).toBe(skippedByRepair[1]);
+    expect(skippedByRepair[0]).toBeLessThan(cancelled.size);
+    expect(run("fleetsync").invertedPairs).toBe(0);
+  });
+});
+
 describe("runStrategy", () => {
   const deterministic = (m: ReturnType<typeof runStrategy>): unknown => ({
     ...m,

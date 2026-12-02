@@ -2,7 +2,9 @@
  * Event taxonomy for the Phase 2 simulator.
  *
  * The seven Phase 2 events, plus `vehicle.blocked` / `vehicle.unblocked`
- * (Phase 3, M4), emitted only with closedEdgePolicy "block".
+ * (Phase 3, M4), emitted only with closedEdgePolicy "block", and
+ * `order.skipped` (Phase 3, M7.1), emitted when a vehicle reaches a stop whose
+ * service was cancelled.
  *
  * Every event carries a monotonic `seq` assigned by the log, so the log is a
  * total order and never needs re-sorting.
@@ -13,6 +15,7 @@ export type SimulationEventType =
   | "vehicle.edge_entered"
   | "vehicle.edge_completed"
   | "order.served"
+  | "order.skipped"
   | "vehicle.route_completed"
   | "vehicle.blocked"
   | "vehicle.unblocked"
@@ -55,6 +58,15 @@ export interface VehicleEdgeCompletedEvent
 }
 
 export interface OrderServedEvent extends SimulationEventBase<"order.served"> {
+  readonly vehicleId: string;
+  readonly routeId: string;
+  readonly orderId: string;
+  readonly nodeId: string;
+  readonly sequenceNo: number;
+}
+
+/** The vehicle reached the stop but did not serve it (cancelled, M7.1). */
+export interface OrderSkippedEvent extends SimulationEventBase<"order.skipped"> {
   readonly vehicleId: string;
   readonly routeId: string;
   readonly orderId: string;
@@ -112,6 +124,7 @@ export type SimulationEvent =
   | VehicleEdgeEnteredEvent
   | VehicleEdgeCompletedEvent
   | OrderServedEvent
+  | OrderSkippedEvent
   | VehicleRouteCompletedEvent
   | VehicleBlockedEvent
   | VehicleUnblockedEvent

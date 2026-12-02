@@ -1,9 +1,11 @@
+import { planCancellationRepair } from "./cancellationRepair.js";
 import { planFallback } from "./fallbackPlanner.js";
 import {
   checkFleetInvariants,
   type FleetInvariantReport,
 } from "./fleetInvariants.js";
 import type { OperationalEvent } from "./operationalEvents.js";
+import { withDerivedStatuses } from "./orderStatus.js";
 import {
   OperationalEventProcessor,
   type OperationalEventProcessingResult,
@@ -16,6 +18,7 @@ import {
 import type {
   RouteReplacementFailureReason,
   SimulationEngine,
+  StopServiceCancellationFailureReason,
 } from "./simulation.js";
 import type { SimulationEvent } from "./simulationEvents.js";
 import type { Order, Vehicle } from "./types.js";
@@ -30,8 +33,8 @@ import type { Order, Vehicle } from "./types.js";
  *   engine.retryBlockedVehicles()       M4.0b, after a reopening
  *
  * This wrapper is the only code that calls both the processor and the
- * engine. The M3 processor is not modified: used on its own it keeps its
- * documented behaviour.
+ * engine. The M3 processor keeps its own documented behaviour; since M7 it
+ * also derives order statuses and applies cancellations to its registry.
  *
  * The engine must use closedEdgePolicy "block". A vehicle whose route cannot
  * be repaired then keeps doing every feasible leg and is held in front of
@@ -59,8 +62,18 @@ import type { Order, Vehicle } from "./types.js";
  * re-planned (no churn). If even the depot cannot be reached, the fallback
  * fails (DEPOT_UNREACHABLE) and the engine keeps the vehicle blocked.
  *
+ * Cancellation (M7.4): an applied order_cancelled is handled by
+ * planCancellationRepair. The order leaves the UNREACHABLE pool if it was
+ * there; a modifiable stop is spliced out (mode C) or, if that is not
+ * possible, the vehicle is re-planned with every cancelled order excluded
+ * (mode B); a committed stop, or one no plan can remove, is skipped on
+ * arrival by the engine. Only the vehicle carrying the order is touched.
+ * Every fallback run for any other event also excludes cancelled orders, so
+ * a cancelled order is never planned again.
+ *
  * After every applied event the whole committed plan is checked with
- * checkFleetInvariants and the report is returned with the outcomes.
+ * checkFleetInvariants, including ORDER_STATUS against the engine's delivery
+ * records, and the report is returned with the outcomes.
  */
 
 export interface OperationalEventOrchestratorOptions {
@@ -131,6 +144,56 @@ export type FallbackOutcome =
       readonly detail: string;
     };
 
+export type CancellationOutcome =
+  | {
+      readonly orderId: string;
+      /** The order was on no route (pending, or held in the pool). */
+      readonly kind: "off_route";
+      readonly removedFromPool: boolean;
+    }
+  | {
+      readonly orderId: string;
+      readonly vehicleId: string;
+      readonly routeId: string;
+      readonly kind: "spliced";
+      readonly legIndex: number;
+      readonly fromVersion: number;
+      readonly toVersion: number;
+    }
+  | {
+      readonly orderId: string;
+      readonly vehicleId: string;
+      readonly routeId: string;
+      readonly kind: "replanned";
+      readonly legIndex: number;
+      readonly reason: "SPLICE_NO_PATH" | "SPLICE_INVALID";
+      readonly fromVersion: number;
+      readonly toVersion: number;
+      readonly sequence: readonly string[];
+      readonly dropped: readonly string[];
+      readonly reinserted: readonly string[];
+      readonly removed: readonly string[];
+    }
+  | {
+      readonly orderId: string;
+      readonly vehicleId: string;
+      readonly routeId: string;
+      /** Left on the route; the engine skips its service on arrival. */
+      readonly kind: "skipped";
+      readonly legIndex: number;
+      readonly reason: "COMMITTED_STOP" | "NO_FEASIBLE_REPLAN" | "COMMIT_REJECTED";
+      readonly detail: string;
+    }
+  | {
+      readonly orderId: string;
+      readonly kind: "failed";
+      readonly reason:
+        | "INCONSISTENT_INPUT"
+        | "NOT_CANCELLABLE"
+        | StopServiceCancellationFailureReason;
+      readonly detail: string;
+    };
+
 export interface UnreachableOrder {
   readonly orderId: string;
   /** The vehicle still carrying it. */
@@ -149,6 +212,16 @@ export type RepairReport =
       /** Fleet-wide hard-constraint check after this event. */
       readonly invariants: FleetInvariantReport;
       /** Engine events emitted by commits and retries, in order. */
+      readonly simulationEvents: readonly SimulationEvent[];
+    }
+  | {
+      /** order_cancelled (M7.4): what was done for the cancelled order. */
+      readonly status: "cancellation";
+      readonly cancellation: CancellationOutcome;
+      /** UNREACHABLE pool after this event, sorted by orderId. */
+      readonly unreachableOrders: readonly UnreachableOrder[];
+      readonly invariants: FleetInvariantReport;
+      /** Engine events emitted by the commit (e.g. a blocked vehicle resuming). */
       readonly simulationEvents: readonly SimulationEvent[];
     }
   | {
@@ -199,9 +272,16 @@ export class OperationalEventOrchestrator {
     );
   }
 
-  /** Orders known to the underlying M3 processor (see its getOrders). */
+  /**
+   * Orders known to the underlying M3 processor, with statuses derived from
+   * the engine and the UNREACHABLE pool (held orders read `unreachable`).
+   */
   getOrders(): readonly Order[] {
-    return this.#processor.getOrders();
+    return withDerivedStatuses({
+      orders: this.#processor.getOrders(),
+      snapshot: this.#engine.getRouteProgressSnapshot(),
+      heldOrders: this.#held,
+    });
   }
 
   handle(event: OperationalEvent): OrchestratedEventResult {
@@ -215,6 +295,10 @@ export class OperationalEventOrchestrator {
         status: "skipped",
         reason: "ORDER_INSERTION_DEFERRED",
       });
+    }
+
+    if (event.type === "order_cancelled") {
+      return freezeResult(processing, this.#handleCancellation(event.orderId));
     }
 
     const identification = processing.identification;
@@ -332,13 +416,7 @@ export class OperationalEventOrchestrator {
       simulationEvents,
     );
 
-    const invariants = checkFleetInvariants({
-      snapshot: this.#engine.getRouteProgressSnapshot(),
-      graph: this.#graph,
-      orders: this.#processor.getOrders(),
-      vehicles: this.#vehicles,
-      heldOrders: this.#held,
-    });
+    const invariants = this.#checkInvariants();
 
     return freezeResult(processing, {
       status: "completed",
@@ -388,6 +466,7 @@ export class OperationalEventOrchestrator {
         vehicles: this.#vehicles,
         vehicleId,
         heldOrderIds,
+        excludedOrderIds: this.#cancelledOrderIds(),
       });
 
       if (!planned.ok) {
@@ -456,6 +535,179 @@ export class OperationalEventOrchestrator {
     }
 
     return Object.freeze(results.map((result) => Object.freeze(result)));
+  }
+
+  /**
+   * M7.4: removes a cancelled order from the pool, then removes its stop
+   * (splice or re-plan) or makes the engine skip it on arrival.
+   */
+  #handleCancellation(orderId: string): RepairReport {
+    const simulationEvents: SimulationEvent[] = [];
+    const removedFromPool = this.#held.delete(orderId);
+    const snapshot = this.#engine.getRouteProgressSnapshot();
+
+    const planned = planCancellationRepair({
+      snapshot,
+      graph: this.#graph,
+      orders: this.#processor.getOrders(),
+      vehicles: this.#vehicles,
+      orderId,
+      cancelledOrderIds: this.#cancelledOrderIds(),
+      heldOrders: this.#held,
+    });
+
+    let cancellation: CancellationOutcome;
+    if (!planned.ok) {
+      cancellation = { orderId, kind: "failed", reason: planned.reason, detail: planned.detail };
+    } else {
+      const plan = planned.plan;
+      switch (plan.kind) {
+        case "off_route":
+          cancellation = { orderId, kind: "off_route", removedFromPool };
+          break;
+
+        case "spliced": {
+          const committed = this.#engine.replaceCommittedPlan({
+            vehicleId: plan.vehicleId,
+            expectedSimTime: plan.expectedSimTime,
+            expectedRoute: plan.expectedRoute,
+            expectedVehicleState: plan.expectedVehicleState,
+            newRoute: plan.route,
+          });
+          if (committed.ok) {
+            simulationEvents.push(...committed.events);
+            cancellation = {
+              orderId,
+              vehicleId: plan.vehicleId,
+              routeId: plan.routeId,
+              kind: "spliced",
+              legIndex: plan.legIndex,
+              fromVersion: plan.fromVersion,
+              toVersion: plan.toVersion,
+            };
+          } else {
+            cancellation = this.#skipAfterRejectedCommit(orderId, plan, committed.detail);
+          }
+          break;
+        }
+
+        case "replanned": {
+          const f = plan.fallback;
+          const committed = this.#engine.replaceCommittedPlan({
+            vehicleId: f.vehicleId,
+            expectedSimTime: f.expectedSimTime,
+            expectedRoute: f.expectedRoute,
+            expectedVehicleState: f.expectedVehicleState,
+            newRoute: f.route,
+          });
+          if (committed.ok) {
+            simulationEvents.push(...committed.events);
+            for (const id of f.reinserted) {
+              this.#held.delete(id);
+            }
+            for (const id of f.dropped) {
+              this.#held.set(id, f.vehicleId);
+            }
+            cancellation = {
+              orderId,
+              vehicleId: plan.vehicleId,
+              routeId: plan.routeId,
+              kind: "replanned",
+              legIndex: plan.legIndex,
+              reason: plan.reason,
+              fromVersion: f.fromVersion,
+              toVersion: f.toVersion,
+              sequence: f.sequence,
+              dropped: f.dropped,
+              reinserted: f.reinserted,
+              removed: f.removed,
+            };
+          } else {
+            cancellation = this.#skipAfterRejectedCommit(orderId, plan, committed.detail);
+          }
+          break;
+        }
+
+        case "skip": {
+          const skipped = this.#engine.cancelStopService(plan.request);
+          cancellation = skipped.ok
+            ? {
+                orderId,
+                vehicleId: plan.vehicleId,
+                routeId: plan.routeId,
+                kind: "skipped",
+                legIndex: plan.legIndex,
+                reason: plan.reason,
+                detail: plan.detail,
+              }
+            : { orderId, kind: "failed", reason: skipped.reason, detail: skipped.detail };
+          break;
+        }
+      }
+    }
+
+    return {
+      status: "cancellation",
+      cancellation: Object.freeze(cancellation),
+      unreachableOrders: this.getUnreachableOrders(),
+      invariants: this.#checkInvariants(),
+      simulationEvents: Object.freeze(simulationEvents),
+    };
+  }
+
+  /**
+   * A planned replacement was refused by the engine (a bug guard: nothing
+   * advances between planning and committing). The cancellation is still
+   * honoured by skipping the stop on arrival.
+   */
+  #skipAfterRejectedCommit(
+    orderId: string,
+    plan: { readonly vehicleId: string; readonly routeId: string; readonly legIndex: number },
+    detail: string,
+  ): CancellationOutcome {
+    const snapshot = this.#engine.getRouteProgressSnapshot();
+    const index = snapshot.vehicleStates.findIndex((s) => s.vehicleId === plan.vehicleId);
+    const route = snapshot.routes[index];
+    const state = snapshot.vehicleStates[index];
+    if (route === undefined || state === undefined) {
+      return { orderId, kind: "failed", reason: "UNKNOWN_VEHICLE", detail };
+    }
+    const skipped = this.#engine.cancelStopService({
+      vehicleId: plan.vehicleId,
+      orderId,
+      expectedSimTime: snapshot.simTime,
+      expectedRoute: route,
+      expectedVehicleState: state,
+    });
+    return skipped.ok
+      ? {
+          orderId,
+          vehicleId: plan.vehicleId,
+          routeId: plan.routeId,
+          kind: "skipped",
+          legIndex: plan.legIndex,
+          reason: "COMMIT_REJECTED",
+          detail,
+        }
+      : { orderId, kind: "failed", reason: skipped.reason, detail: `${detail}; ${skipped.detail}` };
+  }
+
+  #cancelledOrderIds(): readonly string[] {
+    return this.#processor
+      .getOrders()
+      .filter((order) => order.status === "cancelled")
+      .map((order) => order.id);
+  }
+
+  #checkInvariants(): FleetInvariantReport {
+    return checkFleetInvariants({
+      snapshot: this.#engine.getRouteProgressSnapshot(),
+      graph: this.#graph,
+      orders: this.#processor.getOrders(),
+      vehicles: this.#vehicles,
+      heldOrders: this.#held,
+      deliveries: this.#engine.getState().deliveries,
+    });
   }
 }
 

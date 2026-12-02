@@ -99,6 +99,8 @@ function makeState(
     completedEdgeIds: [],
     completedLegIndexes: [],
     servedOrderIds: [],
+    skippedOrderIds: [],
+    pendingSkipOrderIds: [],
     serviceElapsed: 0,
     totalTravelTime: 0,
     departedAtSimTime: null,
@@ -1081,9 +1083,9 @@ describe("route input validation", () => {
     }
   });
 
-  it("returns a structured failure for deferred event types instead of throwing", () => {
+  it("returns a structured failure for the deferred event type instead of throwing", () => {
+    // order_cancelled is supported since M7.2; vehicle_broken_down is not.
     const deferred = [
-      { id: "e1", type: "order_cancelled", effectiveTime: 1, orderId: "o1" },
       { id: "e2", type: "vehicle_broken_down", effectiveTime: 1, vehicleId: "v-a" },
     ] as unknown as AffectednessEvent[];
 

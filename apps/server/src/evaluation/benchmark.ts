@@ -11,14 +11,17 @@ import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
  *
  * Reported per tier x scenario x strategy as mean and sample standard
  * deviation over seeds, each metric on its own (no single score). Derived:
- *   service rate         delivered / total orders
+ *   service rate         delivered / (total orders - cancelled orders)
  *   travel overhead      travel time vs the same seed's S1 run of the same
  *                        strategy (only for runs that completed and
  *                        delivered everything)
  *   latency ratio        fleetsync mean latency / cold mean latency
  *   local repair rate    affecting events resolved without the fallback
  *   recovery efficiency  (undelivered_static - undelivered_fleetsync) /
- *                        undelivered_static; N/A when static-only lost none
+ *                        undelivered_static; N/A when static-only lost none.
+ *                        Cancelled orders are never counted as undelivered.
+ *   travel saved         (S6) static-only travel minus the strategy's travel,
+ *                        same seed: what responding to cancellations saves
  * BenchmarkCost (secondary, Notion policy weights; lateness is N/A because
  * time windows are not implemented): travel + 30 x (vehicles used - 1)
  * + 5 x stop churn.
@@ -80,6 +83,7 @@ export const CSV_COLUMNS = [
   "routeChanges", "stopChurn", "fallbackEvents", "invariantViolations", "benchmarkCost",
   "modifiedRoutes", "activeRoutes", "invertedPairs", "comparablePairs",
   "reassignedOrders", "comparableOrders", "committedPreserved", "committedChecked",
+  "cancelledOrders", "skippedStops",
 ] as const;
 
 export function toCsv(rows: readonly BenchmarkRow[]): string {
@@ -147,12 +151,12 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
           const s1 = rows.find(
             (x) => x.tier === tier && x.seed === r.seed && x.strategy === strategy && x.scenario === "S1_none",
           );
-          return s1 !== undefined && r.completed && r.delivered === r.totalOrders && s1.totalTravelTime > 0
+          return s1 !== undefined && r.completed && r.delivered === r.totalOrders - r.cancelledOrders && s1.totalTravelTime > 0
             ? [(100 * (r.totalTravelTime - s1.totalTravelTime)) / s1.totalTravelTime]
             : [];
         });
         out.push(
-          `| ${strategy} | ${fmt(stat(runs.map((r) => (100 * r.delivered) / r.totalOrders)))} | ${fmt(stat(runs.map((r) => r.unreachable)), 2)} | ${fmt(stat(runs.map((r) => r.blockedVehicles)), 2)} | ${fmt(stat(runs.map((r) => r.totalTravelTime)))} | ${overhead.length === 0 ? "N/A" : `${fmt(stat(overhead))} (n=${String(overhead.length)})`} | ${fmt(stat(runs.map((r) => r.latencyMeanMs)), 2)} | ${fmt(stat(runs.map((r) => r.latencyMaxMs)), 2)} | ${fmt(stat(runs.map((r) => r.routeChanges)))} | ${fmt(stat(runs.map((r) => r.stopChurn)))} | ${fmt(stat(runs.map((r) => r.fallbackEvents)), 2)} | ${String(runs.reduce((a, r) => a + r.invariantViolations, 0))} | ${fmt(stat(runs.map((r) => r.benchmarkCost)))} |`,
+          `| ${strategy} | ${fmt(stat(runs.map((r) => (100 * r.delivered) / (r.totalOrders - r.cancelledOrders))))} | ${fmt(stat(runs.map((r) => r.unreachable)), 2)} | ${fmt(stat(runs.map((r) => r.blockedVehicles)), 2)} | ${fmt(stat(runs.map((r) => r.totalTravelTime)))} | ${overhead.length === 0 ? "N/A" : `${fmt(stat(overhead))} (n=${String(overhead.length)})`} | ${fmt(stat(runs.map((r) => r.latencyMeanMs)), 2)} | ${fmt(stat(runs.map((r) => r.latencyMaxMs)), 2)} | ${fmt(stat(runs.map((r) => r.routeChanges)))} | ${fmt(stat(runs.map((r) => r.stopChurn)))} | ${fmt(stat(runs.map((r) => r.fallbackEvents)), 2)} | ${String(runs.reduce((a, r) => a + r.invariantViolations, 0))} | ${fmt(stat(runs.map((r) => r.benchmarkCost)))} |`,
         );
       }
 
@@ -186,13 +190,31 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
         const local = fs.reduce((a, r) => a + Math.max(0, r.affectingEvents - r.fallbackEvents), 0);
         derived.push(`local repair rate = ${((100 * local) / affecting).toFixed(1)}% of ${String(affecting)} affecting events`);
       }
-      const lostStatic = so.reduce((a, r) => a + (r.totalOrders - r.delivered), 0);
-      const lostFs = fs.reduce((a, r) => a + (r.totalOrders - r.delivered), 0);
+      const lost = (r: BenchmarkRow): number => r.totalOrders - r.cancelledOrders - r.delivered;
+      const lostStatic = so.reduce((a, r) => a + lost(r), 0);
+      const lostFs = fs.reduce((a, r) => a + lost(r), 0);
       derived.push(
         lostStatic === 0
           ? "recovery efficiency = N/A (static-only lost no orders)"
           : `recovery efficiency = ${((100 * (lostStatic - lostFs)) / lostStatic).toFixed(1)}% (undelivered: static-only ${String(lostStatic)}, fleetsync ${String(lostFs)})`,
       );
+      const cancelled = cell.reduce((a, r) => a + r.cancelledOrders, 0);
+      if (cancelled > 0) {
+        const saved = (strategy: StrategyId): string => {
+          const deltas = cell
+            .filter((r) => r.strategy === strategy)
+            .flatMap((r) => {
+              const base = so.find((x) => x.seed === r.seed);
+              return base === undefined ? [] : [base.totalTravelTime - r.totalTravelTime];
+            });
+          return fmt(stat(deltas));
+        };
+        const skipped = (strategy: StrategyId): string =>
+          String(cell.filter((r) => r.strategy === strategy).reduce((a, r) => a + r.skippedStops, 0));
+        derived.push(
+          `cancelled orders (all strategies) = ${String(cancelled)}; travel saved vs static-only: cold ${saved("cold")}, fleetsync ${saved("fleetsync")}; stops driven to but skipped: static-only ${skipped("static_only")}, cold ${skipped("cold")}, fleetsync ${skipped("fleetsync")}`,
+        );
+      }
       out.push("", `Derived: ${derived.join("; ")}.`, "");
     }
   }

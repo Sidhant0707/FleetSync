@@ -1,4 +1,5 @@
 import type {
+  OrderCancelledEvent,
   OrderCreatedEvent,
   RoadClosedEvent,
   RoadReopenedEvent,
@@ -60,7 +61,10 @@ import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
  *     plus, while traveling, the edges of the current leg before the
  *     in-flight one;
  *   - completedLegIndexes: 0..n-1 for the n completed legs;
- *   - servedOrderIds: the arrival orders of legs whose service has finished.
+ *   - servedOrderIds: the arrival orders of legs whose service has finished;
+ *   - skippedOrderIds (M7.1): the arrival orders of passed legs whose service
+ *     was cancelled. Each passed leg's arrival order is in exactly one of the
+ *     two lists, and both keep leg order.
  * `[A, C]` is rejected where `[A, B]` is expected even though both have two
  * elements.
  *
@@ -85,8 +89,16 @@ import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
  *                          Route improvement is not detected.
  *   - order_created:       always processable. Never inspects the route input,
  *                          so even inconsistent input cannot block it.
- *   - order_cancelled and vehicle_broken_down are deferred; passing one at
- *     runtime returns UNSUPPORTED_EVENT_TYPE.
+ *   - order_cancelled (M7.2): validates the route input, then reports where
+ *                          the order sits: on no route (`assignment` null), or
+ *                          on one vehicle's route with its stop classified as
+ *                          `passed` (leg completed), `in_service` (being
+ *                          serviced now), `committed` (its leg lies before the
+ *                          first modifiable position, e.g. the vehicle is on
+ *                          that leg's final edge) or `modifiable`. It never
+ *                          reports affected routes; the repair decides.
+ *   - vehicle_broken_down is deferred; passing one at runtime returns
+ *     UNSUPPORTED_EVENT_TYPE.
  * The commitment-resolving events (closure, retime and reopening) all validate
  * the route input, so a corrupt snapshot is reported rather than ignored.
  *
@@ -110,7 +122,8 @@ export type AffectednessEvent =
   | RoadClosedEvent
   | RoadReopenedEvent
   | TravelTimeChangedEvent
-  | OrderCreatedEvent;
+  | OrderCreatedEvent
+  | OrderCancelledEvent;
 
 /** Position of one edge in a route: leg, then edge within that leg. */
 export interface RouteEdgePosition {
@@ -211,11 +224,39 @@ export interface OrderCreatedAffectedResult {
   readonly processing: "ALWAYS";
 }
 
+/**
+ * Where a cancelled order's stop sits relative to its vehicle's commitment.
+ * The leg is the one whose arrival order is the cancelled order.
+ */
+export type CancelledStopPosition =
+  | "passed"
+  | "in_service"
+  | "committed"
+  | "modifiable";
+
+export interface CancelledOrderAssignment {
+  readonly routeId: string;
+  readonly vehicleId: string;
+  readonly routeVersion: number;
+  readonly legIndex: number;
+  readonly stop: CancelledStopPosition;
+}
+
+export interface OrderCancelledAffectedResult {
+  readonly ok: true;
+  readonly kind: "order_cancelled";
+  readonly orderId: string;
+  /** Null when no committed route arrives at the order. */
+  readonly assignment: CancelledOrderAssignment | null;
+  readonly affectedRoutes: readonly [];
+}
+
 export type AffectedEntityResult =
   | RoadClosedAffectedResult
   | TravelTimeChangedAffectedResult
   | RoadReopenedAffectedResult
   | OrderCreatedAffectedResult
+  | OrderCancelledAffectedResult
   | AffectedEntityFailure;
 
 // ---------------------------------------------------------------------------
@@ -345,6 +386,21 @@ export function identifyAffectedEntities(
         edgeId: event.edgeId,
         affectedRoutes: NO_ROUTES,
         mayEnableUnreachableOrders: true,
+      });
+    }
+
+    case "order_cancelled": {
+      const resolved = resolveInput(input);
+      if (!resolved.ok) {
+        return resolved;
+      }
+
+      return Object.freeze({
+        ok: true,
+        kind: "order_cancelled",
+        orderId: event.orderId,
+        assignment: findCancelledStop(resolved.entries, event.orderId),
+        affectedRoutes: NO_ROUTES,
       });
     }
 
@@ -577,10 +633,18 @@ function checkHistory(
     (_, index) => index,
   );
 
+  // A passed leg's arrival order was either served or skipped (M7.1). The
+  // state's skipped IDs decide which; both sequences must then match exactly,
+  // so a skipped ID that no passed leg arrives at, or one listed twice, still
+  // fails.
+  const skipped = new Set(state.skippedOrderIds);
   const expectedServed: string[] = [];
+  const expectedSkipped: string[] = [];
   for (const leg of route.legs.slice(0, expected.servedLegCount)) {
     if (leg.arrivalOrderId !== null) {
-      expectedServed.push(leg.arrivalOrderId);
+      (skipped.has(leg.arrivalOrderId) ? expectedSkipped : expectedServed).push(
+        leg.arrivalOrderId,
+      );
     }
   }
 
@@ -602,6 +666,12 @@ function checkHistory(
       state.vehicleId,
       state.servedOrderIds,
       expectedServed,
+    ) ??
+    sequenceMismatch(
+      "skippedOrderIds",
+      state.vehicleId,
+      state.skippedOrderIds,
+      expectedSkipped,
     )
   );
 }
@@ -702,6 +772,7 @@ function commitmentFailure(
 
 interface ResolvedRoute {
   readonly route: ExpandedRoute;
+  readonly state: VehicleSimulationState;
   readonly commitment: RouteCommitment;
 }
 
@@ -815,10 +886,56 @@ function resolveInput(input: RouteProgressInput): ResolvedInput {
       return failure(resolved.reason, resolved.detail);
     }
 
-    entries.push({ route, commitment: resolved.commitment });
+    entries.push({ route, state, commitment: resolved.commitment });
   }
 
   return { ok: true, entries };
+}
+
+/**
+ * The first route (in (vehicleId, routeId) order) with a leg arriving at the
+ * order, and that stop's position. A consistent fleet has at most one.
+ */
+function findCancelledStop(
+  entries: readonly ResolvedRoute[],
+  orderId: string,
+): CancelledOrderAssignment | null {
+  for (const { route, state, commitment } of entries) {
+    const legIndex = route.legs.findIndex((leg) => leg.arrivalOrderId === orderId);
+    if (legIndex < 0) {
+      continue;
+    }
+
+    return Object.freeze({
+      routeId: route.routeId,
+      vehicleId: route.vehicleId,
+      routeVersion: route.version,
+      legIndex,
+      stop: cancelledStopPosition(legIndex, state, commitment),
+    });
+  }
+
+  return null;
+}
+
+function cancelledStopPosition(
+  legIndex: number,
+  state: VehicleSimulationState,
+  commitment: RouteCommitment,
+): CancelledStopPosition {
+  if (state.phase === "completed" || legIndex < state.legIndex) {
+    return "passed";
+  }
+  if (legIndex === state.legIndex && state.phase === "servicing") {
+    return "in_service";
+  }
+  // Same rule the engine uses for plan replacement: every leg before the
+  // first modifiable position is copied verbatim, so its stop is fixed.
+  const boundary = commitment.modifiableFrom;
+  if (boundary === null || legIndex < boundary.legIndex) {
+    return "committed";
+  }
+  return "modifiable";
 }
 
 function collectAffected(
@@ -922,8 +1039,8 @@ function failure(
 
 /**
  * Compile-time exhaustiveness guard for the switch in identifyAffectedEntities.
- * At runtime it returns a structured failure for the deferred event types
- * (order_cancelled, vehicle_broken_down) and for any malformed event.
+ * At runtime it returns a structured failure for the deferred event type
+ * (vehicle_broken_down) and for any malformed event.
  */
 function unsupportedEvent(event: never): AffectedEntityFailure {
   const type = (event as { readonly type?: unknown }).type;

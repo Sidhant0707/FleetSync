@@ -73,6 +73,18 @@ export interface VehicleSimulationState {
   readonly completedEdgeIds: readonly string[];
   readonly completedLegIndexes: readonly number[];
   readonly servedOrderIds: readonly string[];
+  /**
+   * Orders whose stop this vehicle reached without serving, because their
+   * service was cancelled (M7.1). Append-only, in arrival order. A passed leg's
+   * arrival order is in exactly one of servedOrderIds and skippedOrderIds.
+   */
+  readonly skippedOrderIds: readonly string[];
+  /**
+   * Orders on this vehicle's route, not yet reached, whose service has been
+   * cancelled with cancelStopService: on arrival they are skipped. In the
+   * order the cancellations were made.
+   */
+  readonly pendingSkipOrderIds: readonly string[];
 
   readonly serviceElapsed: number;
   readonly totalTravelTime: number;
@@ -172,6 +184,39 @@ export type RouteReplacementResult =
       readonly detail: string;
     };
 
+/**
+ * A request to cancel the service of one order on a vehicle's route (M7.1).
+ * The staleness guards are the same as for a route replacement.
+ */
+export interface StopServiceCancellationRequest {
+  readonly vehicleId: string;
+  readonly orderId: string;
+  readonly expectedSimTime: number;
+  /** The engine's own route object from the snapshot (compared by identity). */
+  readonly expectedRoute: ExpandedRoute;
+  readonly expectedVehicleState: VehicleSimulationState;
+}
+
+export type StopServiceCancellationFailureReason =
+  | "NOT_RUNNING"
+  | "UNKNOWN_VEHICLE"
+  | "STALE_SIM_TIME"
+  | "STALE_ROUTE"
+  | "PROGRESS_MISMATCH"
+  | "VEHICLE_COMPLETED"
+  | "ORDER_NOT_ON_ROUTE"
+  | "ORDER_ALREADY_PASSED"
+  | "ORDER_IN_SERVICE"
+  | "ALREADY_CANCELLED";
+
+export type StopServiceCancellationResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: StopServiceCancellationFailureReason;
+      readonly detail: string;
+    };
+
 interface VehicleRuntime {
   readonly vehicleId: string;
   expanded: ExpandedRoute;
@@ -189,6 +234,8 @@ interface VehicleRuntime {
   readonly completedEdgeIds: string[];
   readonly completedLegIndexes: number[];
   readonly servedOrderIds: string[];
+  readonly skippedOrderIds: string[];
+  pendingSkipOrderIds: string[];
   /**
    * Orders loaded on this vehicle at departure: the arrival orders of its
    * initial route. A replacement plan may only serve orders from this set.
@@ -345,6 +392,8 @@ export class SimulationEngine {
         completedEdgeIds: [],
         completedLegIndexes: [],
         servedOrderIds: [],
+        skippedOrderIds: [],
+        pendingSkipOrderIds: [],
         ownedOrderIds: new Set(
           expanded.legs.flatMap((leg) =>
             leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId],
@@ -418,6 +467,154 @@ export class SimulationEngine {
     return this.#replace(request, "plan");
   }
 
+  /**
+   * Staleness guards shared by every plan-changing request: the vehicle
+   * exists, the engine is at the planned simTime, still holds the planned
+   * route object, and the vehicle state equals the planned one field by field.
+   * A completed vehicle can no longer be changed.
+   */
+  /**
+   * Cancels the service of one order on a vehicle's route (Phase 3, M7.1,
+   * "skip on arrival"). The route is NOT changed: the vehicle still drives to
+   * the stop, but on arrival it emits `order.skipped`, records no delivery and
+   * no service time, and starts its next leg at once.
+   *
+   * This is how a cancellation is honoured when the stop cannot be removed
+   * from the plan, for example when the vehicle is on the final edge into it
+   * (that leg is fully committed). Strategies that never re-plan use it for
+   * every cancelled stop.
+   *
+   * Every staleness guard of replaceCommittedRoute applies. The order must be
+   * the arrival order of a leg of this vehicle's route that has not been
+   * reached yet:
+   *   - ORDER_NOT_ON_ROUTE    no leg of the route arrives at it;
+   *   - ORDER_ALREADY_PASSED  its leg was already completed (served or skipped);
+   *   - ORDER_IN_SERVICE      the vehicle is servicing it right now;
+   *   - ALREADY_CANCELLED     its service is already pending cancellation.
+   * Nothing changes on any failure. A later plan replacement that removes the
+   * order from the route also drops its pending skip.
+   */
+  cancelStopService(
+    request: StopServiceCancellationRequest,
+  ): StopServiceCancellationResult {
+    if (this.#status !== "running") {
+      return cancellationFailure(
+        "NOT_RUNNING",
+        `Stop service can only be cancelled while the simulation is running (status: ${this.#status})`,
+      );
+    }
+
+    const guarded = this.#guard(request);
+    if (!guarded.ok) {
+      return cancellationFailure(guarded.reason, guarded.detail);
+    }
+    const { runtime } = guarded;
+
+    const legIndex = runtime.expanded.legs.findIndex(
+      (leg) => leg.arrivalOrderId === request.orderId,
+    );
+    if (legIndex < 0) {
+      return cancellationFailure(
+        "ORDER_NOT_ON_ROUTE",
+        `Order ${request.orderId} is not on the route of vehicle ${runtime.vehicleId}`,
+      );
+    }
+
+    if (runtime.phase === "servicing" && legIndex === runtime.legIndex) {
+      return cancellationFailure(
+        "ORDER_IN_SERVICE",
+        `Vehicle ${runtime.vehicleId} is servicing order ${request.orderId}`,
+      );
+    }
+
+    // While traveling or blocked, legIndex names the leg not yet reached;
+    // while servicing, the leg just completed (handled above).
+    if (legIndex < runtime.legIndex) {
+      return cancellationFailure(
+        "ORDER_ALREADY_PASSED",
+        `Vehicle ${runtime.vehicleId} has already passed the stop of order ${request.orderId}`,
+      );
+    }
+
+    if (runtime.pendingSkipOrderIds.includes(request.orderId)) {
+      return cancellationFailure(
+        "ALREADY_CANCELLED",
+        `The service of order ${request.orderId} is already cancelled`,
+      );
+    }
+
+    runtime.pendingSkipOrderIds = [
+      ...runtime.pendingSkipOrderIds,
+      request.orderId,
+    ];
+    return Object.freeze({ ok: true });
+  }
+
+  #guard(request: {
+    readonly vehicleId: string;
+    readonly expectedSimTime: number;
+    readonly expectedRoute: ExpandedRoute;
+    readonly expectedVehicleState: VehicleSimulationState;
+  }):
+    | {
+        readonly ok: true;
+        readonly runtime: VehicleRuntime;
+        readonly current: VehicleSimulationState;
+      }
+    | {
+        readonly ok: false;
+        readonly reason: RouteReplacementFailureReason &
+          StopServiceCancellationFailureReason;
+        readonly detail: string;
+      } {
+    const runtime = this.#runtimes.find(
+      (candidate) => candidate.vehicleId === request.vehicleId,
+    );
+    if (runtime === undefined) {
+      return {
+        ok: false,
+        reason: "UNKNOWN_VEHICLE",
+        detail: `No vehicle ${request.vehicleId} in this simulation`,
+      };
+    }
+
+    if (this.#clock.simTime !== request.expectedSimTime) {
+      return {
+        ok: false,
+        reason: "STALE_SIM_TIME",
+        detail: `Planned at simTime ${String(request.expectedSimTime)} but the engine is at ${String(this.#clock.simTime)}`,
+      };
+    }
+
+    if (runtime.expanded !== request.expectedRoute) {
+      return {
+        ok: false,
+        reason: "STALE_ROUTE",
+        detail: `Vehicle ${runtime.vehicleId} no longer holds the expected route object (committed version ${String(runtime.expanded.version)}, expected version ${String(request.expectedRoute.version)})`,
+      };
+    }
+
+    const current = this.#snapshotVehicle(runtime);
+    const mismatch = firstStateMismatch(current, request.expectedVehicleState);
+    if (mismatch !== null) {
+      return {
+        ok: false,
+        reason: "PROGRESS_MISMATCH",
+        detail: `Vehicle ${runtime.vehicleId} progress differs from the expected state in field ${mismatch}`,
+      };
+    }
+
+    if (runtime.phase === "completed") {
+      return {
+        ok: false,
+        reason: "VEHICLE_COMPLETED",
+        detail: `Vehicle ${runtime.vehicleId} has completed its route`,
+      };
+    }
+
+    return { ok: true, runtime, current };
+  }
+
   #replace(
     request: RouteReplacementRequest,
     mode: "path" | "plan",
@@ -429,45 +626,11 @@ export class SimulationEngine {
       );
     }
 
-    const runtime = this.#runtimes.find(
-      (candidate) => candidate.vehicleId === request.vehicleId,
-    );
-    if (runtime === undefined) {
-      return replacementFailure(
-        "UNKNOWN_VEHICLE",
-        `No vehicle ${request.vehicleId} in this simulation`,
-      );
+    const guarded = this.#guard(request);
+    if (!guarded.ok) {
+      return replacementFailure(guarded.reason, guarded.detail);
     }
-
-    if (this.#clock.simTime !== request.expectedSimTime) {
-      return replacementFailure(
-        "STALE_SIM_TIME",
-        `Planned at simTime ${String(request.expectedSimTime)} but the engine is at ${String(this.#clock.simTime)}`,
-      );
-    }
-
-    if (runtime.expanded !== request.expectedRoute) {
-      return replacementFailure(
-        "STALE_ROUTE",
-        `Vehicle ${runtime.vehicleId} no longer holds the expected route object (committed version ${String(runtime.expanded.version)}, expected version ${String(request.expectedRoute.version)})`,
-      );
-    }
-
-    const current = this.#snapshotVehicle(runtime);
-    const mismatch = firstStateMismatch(current, request.expectedVehicleState);
-    if (mismatch !== null) {
-      return replacementFailure(
-        "PROGRESS_MISMATCH",
-        `Vehicle ${runtime.vehicleId} progress differs from the expected state in field ${mismatch}`,
-      );
-    }
-
-    if (runtime.phase === "completed") {
-      return replacementFailure(
-        "VEHICLE_COMPLETED",
-        `Vehicle ${runtime.vehicleId} has completed its route`,
-      );
-    }
+    const { runtime, current } = guarded;
 
     const commitment = resolveRouteCommitment(runtime.expanded, current);
     if (!commitment.ok) {
@@ -507,6 +670,16 @@ export class SimulationEngine {
     const committed = freezeExpandedRoute(request.newRoute);
     runtime.expanded = committed;
     this.#maxSteps = this.#transitionBudget();
+
+    // A pending skip only makes sense for an order still ahead on the route.
+    const ahead = new Set(
+      committed.legs
+        .slice(runtime.legIndex)
+        .flatMap((leg) => (leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId])),
+    );
+    runtime.pendingSkipOrderIds = runtime.pendingSkipOrderIds.filter((orderId) =>
+      ahead.has(orderId),
+    );
 
     const from = this.#log.size;
     if (runtime.phase === "blocked") {
@@ -1120,8 +1293,41 @@ export class SimulationEngine {
       return;
     }
 
+    if (runtime.pendingSkipOrderIds.includes(leg.arrivalOrderId)) {
+      this.#skipStop(runtime, leg, leg.arrivalOrderId);
+      return;
+    }
+
     runtime.phase = "servicing";
     runtime.serviceElapsed = 0;
+  }
+
+  /**
+   * Arrival at a stop whose service was cancelled (M7.1): no service time, no
+   * delivery record. The vehicle starts its next leg at once, exactly as it
+   * would after a completed service.
+   */
+  #skipStop(runtime: VehicleRuntime, leg: RouteLeg, orderId: string): void {
+    runtime.pendingSkipOrderIds = runtime.pendingSkipOrderIds.filter(
+      (pending) => pending !== orderId,
+    );
+
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "order.skipped",
+      vehicleId: runtime.vehicleId,
+      routeId: runtime.expanded.routeId,
+      orderId,
+      nodeId: leg.toNodeId,
+      sequenceNo: requireSequenceNo(runtime, leg),
+    });
+
+    runtime.skippedOrderIds.push(orderId);
+    runtime.serviceElapsed = 0;
+    runtime.legIndex += 1;
+    runtime.edgeIndexInLeg = 0;
+
+    this.#beginLeg(runtime);
   }
 
   #completeRoute(runtime: VehicleRuntime): void {
@@ -1220,12 +1426,30 @@ export class SimulationEngine {
       completedEdgeIds: Object.freeze([...runtime.completedEdgeIds]),
       completedLegIndexes: Object.freeze([...runtime.completedLegIndexes]),
       servedOrderIds: Object.freeze([...runtime.servedOrderIds]),
+      skippedOrderIds: Object.freeze([...runtime.skippedOrderIds]),
+      pendingSkipOrderIds: Object.freeze([...runtime.pendingSkipOrderIds]),
       serviceElapsed: runtime.serviceElapsed,
       totalTravelTime: runtime.totalTravelTime,
       departedAtSimTime: runtime.departedAtSimTime,
       completedAtSimTime: runtime.completedAtSimTime,
     });
   }
+}
+
+function cancellationFailure(
+  reason: StopServiceCancellationFailureReason,
+  detail: string,
+): StopServiceCancellationResult {
+  return Object.freeze({ ok: false, reason, detail });
+}
+
+function requireSequenceNo(runtime: VehicleRuntime, leg: RouteLeg): number {
+  if (leg.arrivalSequenceNo === null) {
+    throw new Error(
+      `Vehicle ${runtime.vehicleId} arrived at order ${String(leg.arrivalOrderId)} on leg ${String(leg.legIndex)} without a sequence number`,
+    );
+  }
+  return leg.arrivalSequenceNo;
 }
 
 function replacementFailure(
