@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { shortestPath } from "../domain/shortestPath.js";
 import { percentile, runBenchmark, stat, toCsv, toMarkdown, CSV_COLUMNS } from "./benchmark.js";
 import { generateInstance } from "./instance.js";
 import { buildScenario, runBaseline, SCENARIOS } from "./scenarios.js";
@@ -357,6 +358,94 @@ describe("runStrategy", () => {
   });
 });
 
+describe("S4_new_orders (M10)", () => {
+  it("creates ceil(10%) orders on free nodes, spread over 10% to 50% of the makespan", () => {
+    for (const [tier, count, seed] of [["A", 2, 5], ["B", 4, 5], ["C", 9, 1], ["C", 9, 2], ["C", 9, 3], ["C", 9, 4]] as const) {
+      const instance = generateInstance(tier, seed);
+      const baseline = runBaseline(instance);
+      const events = buildScenario("S4_new_orders", instance, baseline);
+      expect(events).toHaveLength(count);
+      expect(buildScenario("S4_new_orders", instance, baseline)).toEqual(events);
+      expect(events[0]?.effectiveTime).toBe(Math.max(1, Math.round(baseline.makespan * 0.1)));
+      expect(events.at(-1)?.effectiveTime).toBe(Math.round(baseline.makespan * 0.5));
+      const times = events.map((e) => e.effectiveTime);
+      expect([...times].sort((a, b) => a - b)).toEqual(times);
+
+      const taken = new Set([instance.depot.nodeId, ...instance.orders.map((o) => o.nodeId)]);
+      const graph = instance.buildGraph();
+      for (const e of events) {
+        if (e.type !== "order_created") throw new Error("expected order_created");
+        expect(graph.hasNode(e.nodeId)).toBe(true);
+        expect(taken.has(e.nodeId)).toBe(false);
+        taken.add(e.nodeId); // no two new orders share a node either
+        expect([1, 2, 3]).toContain(e.demand);
+      }
+    }
+  });
+
+  it("no reaction loses them; cold and FleetSync take the same ones; the product arm never takes fewer", () => {
+    let served = 0;
+    for (const seed of [1, 2, 3, 4, 5, 6]) {
+      const instance = generateInstance("A", seed);
+      const baseline = runBaseline(instance);
+      const events = buildScenario("S4_new_orders", instance, baseline);
+      const run = (s: (typeof STRATEGIES)[number]): ReturnType<typeof runStrategy> =>
+        runStrategy(s, instance, events, { horizon: baseline.makespan * 6 });
+      const quiet = runStrategy("static_only", instance, [], { horizon: baseline.makespan * 6 });
+
+      const lost = run("static_only"); // both orders are never served
+      expect(lost).toMatchObject({
+        totalOrders: 17, createdOrders: 2, createdDelivered: 0, createdWaitTotal: 0, unassignedOrders: 2,
+        delivered: 15, totalTravelTime: quiet.totalTravelTime, affectingEvents: 2, invariantViolations: 0,
+      });
+      const cold = run("cold");
+      const fs = run("fleetsync");
+      const full = run("fleetsync_full");
+      for (const m of [cold, fs, full]) {
+        expect(m).toMatchObject({ totalOrders: 17, invariantViolations: 0, completed: true });
+        expect(m.delivered).toBe(15 + m.createdDelivered);
+        expect(m.createdDelivered + m.unassignedOrders).toBe(2);
+        expect(m.createdWaitTotal > 0).toBe(m.createdDelivered > 0);
+      }
+      expect(run("fleetsync_reassign")).toMatchObject({ delivered: fs.delivered, totalTravelTime: fs.totalTravelTime });
+      expect(full.delivered).toBeGreaterThanOrEqual(fs.delivered);
+      expect(fs.dispatchedVehicles + cold.dispatchedVehicles).toBe(0);
+      expect(cold.createdDelivered).toBe(fs.createdDelivered);
+      served += fs.createdDelivered;
+    }
+    expect(served).toBeGreaterThan(0);
+  });
+
+  it("the product arm sends a parked vehicle out when the others are full", () => {
+    // Same instance, plus one vehicle the static plan does not know about, and
+    // capacities cut to what each route already carries: nobody has room.
+    const base = generateInstance("A", 1);
+    const load = (vehicleId: string): number =>
+      base.staticRoutes
+        .filter((r) => r.vehicleId === vehicleId)
+        .flatMap((r) => r.stops)
+        .reduce((sum, s) => sum + (base.orders.find((o) => o.id === s.orderId)?.demand ?? 0), 0);
+    const spare = { id: "v99", label: "Spare", capacity: 20, depotId: base.depot.id, status: "idle" as const };
+    const instance = { ...base, vehicles: [...base.vehicles.map((v) => ({ ...v, capacity: load(v.id) })), spare] };
+    const baseline = runBaseline(instance);
+    const events = buildScenario("S4_new_orders", instance, baseline);
+    const options = { horizon: baseline.makespan * 6 };
+    expect(runStrategy("fleetsync", instance, events, options)).toMatchObject({ createdDelivered: 0, unassignedOrders: 2 });
+    const full = runStrategy("fleetsync_full", instance, events, options);
+    // The first order comes at t=9 and the spare is back at t=38; the second
+    // comes at t=47, and a vehicle that is home is never sent out again (M8, Q3).
+    expect(events.map((e) => e.effectiveTime)).toEqual([9, 47]);
+    expect(full).toMatchObject({
+      createdDelivered: 1, unassignedOrders: 1, dispatchedVehicles: 1, dispatchedOrders: 1, poolInsertions: 0,
+      vehiclesUsed: 4, invariantViolations: 0, completed: true,
+    });
+    // Sent out the moment it arrived: the wait is the drive from the depot.
+    const first = events[0];
+    if (first?.type !== "order_created") throw new Error("expected order_created");
+    expect(full.createdWaitTotal).toBe(shortestPath(instance.buildGraph(), instance.depot.nodeId, first.nodeId).distance);
+  });
+});
+
 describe("churnBetween", () => {
   const m = (entries: Record<string, string[]>): Map<string, string[]> => new Map(Object.entries(entries));
 
@@ -366,14 +455,15 @@ describe("churnBetween", () => {
     expect(churnBetween(m({ v: ["a", "b", "c"] }), m({ v: ["a", "c", "b"] }))).toBe(1); // move one
     expect(churnBetween(m({ v: ["b"] }), m({ v: ["b", "x"] }))).toBe(1); // re-insert x
     expect(churnBetween(m({ v: ["a", "b", "c"] }), m({ v: ["c", "b", "a"] }))).toBe(2);
+    expect(churnBetween(m({ v: ["a"] }), m({ v: ["a"], w: ["x", "y"] }))).toBe(2); // w was sent out (M10)
   });
 });
 
 describe("benchmark report", () => {
   it("runs a small grid and renders CSV and markdown", () => {
-    const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S3_breakdown"] as const, seeds: [1, 2], strategies: STRATEGIES };
+    const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S3_breakdown", "S4_new_orders"] as const, seeds: [1, 2], strategies: STRATEGIES };
     const rows = runBenchmark(config);
-    expect(rows).toHaveLength(2 * 2 * STRATEGIES.length);
+    expect(rows).toHaveLength(3 * 2 * STRATEGIES.length);
     const csv = toCsv(rows).trim().split("\n");
     expect(csv[0]).toBe(CSV_COLUMNS.join(","));
     expect(csv).toHaveLength(rows.length + 1);
@@ -385,6 +475,10 @@ describe("benchmark report", () => {
     expect(md).toContain("| fleetsync_reassign |");
     expect(md).toContain("| Reassignment (M8.5) |");
     expect(md).toContain("Paired by seed (reassign - keep)");
+    expect(md).toContain("### S4_new_orders");
+    expect(md).toContain("new orders = 4; delivered/left unassigned/vehicles sent out/mean time to delivery: static_only 0/4/0/N/A, cold ");
+    expect(md).toContain("| Product policies (M10) |");
+    expect(md).toContain("Paired by seed (full - keep)");
   });
 
   it("fleetsync_reassign sends an isolated stop to the pool instead of keeping it (M8.5)", () => {
@@ -417,16 +511,27 @@ describe("benchmark report", () => {
           const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
           expect(m.committedPreserved).toBe(m.committedChecked);
           const reacts = strategy !== "naive" && strategy !== "static_only";
-          if (strategy === "fleetsync_reassign" || (scenario === "S3_breakdown" && reacts)) {
-            // An order changes vehicle only by a release then a pool insertion.
-            expect(m.reassignedOrders).toBeLessThanOrEqual(m.poolInsertions);
-            expect(m.poolInsertions).toBeLessThanOrEqual(m.releasedOrders);
+          const placed = m.poolInsertions + m.dispatchedOrders;
+          if (scenario === "S4_new_orders") {
+            // A new order had no vehicle before, so nothing is "reassigned".
+            expect(m).toMatchObject({ reassignedOrders: 0, releasedOrders: 0, unassignedOrders: m.createdOrders - placed });
+            if (!reacts) expect(placed).toBe(0);
+          } else if (strategy === "fleetsync_reassign" || strategy === "fleetsync_full" || (scenario === "S3_breakdown" && reacts)) {
+            // An order changes vehicle only by a release, then an insertion or a dispatch.
+            expect(m.reassignedOrders).toBeLessThanOrEqual(placed);
+            expect(placed).toBeLessThanOrEqual(m.releasedOrders);
           } else if (scenario === "S3_breakdown") {
             // No reaction: every order the broken vehicle left is lost.
             expect(m).toMatchObject({ reassignedOrders: 0, poolInsertions: 0, unassignedOrders: m.releasedOrders });
           } else {
             expect(m.reassignedOrders).toBe(0);
             expect(m.unassignedOrders + m.releasedOrders + m.poolInsertions).toBe(0);
+          }
+          if (strategy !== "fleetsync_full") {
+            expect(m.dispatchedVehicles + m.dispatchedOrders).toBe(0);
+          }
+          if (scenario !== "S4_new_orders") {
+            expect(m.createdOrders + m.createdDelivered + m.createdWaitTotal).toBe(0);
           }
           expect(m.brokenVehicles).toBeLessThanOrEqual(scenario === "S3_breakdown" ? 1 : 0);
           expect(m.modifiedRoutes).toBeLessThanOrEqual(m.activeRoutes);

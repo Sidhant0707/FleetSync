@@ -247,16 +247,17 @@ describe("orchestrator cancellations keep the engine map consistent (M8.1)", () 
     expect(stateOf(engine, "A")).toBe("cancelled");
   });
 
-  it("an engine order on no route (unassigned) and a created order the engine never registered", () => {
+  it("an engine order on no route (unassigned) and a created order that is still waiting", () => {
     const { engine, orchestrator } = orchestrated();
     expectClean(orchestrator.handle(cancel(1, "E")));
     expect(stateOf(engine, "E")).toBe("cancelled");
 
-    orchestrator.handle({ type: "order_created", id: "n1", effectiveTime: 1, orderId: "N1", nodeId: "X", demand: 1 });
+    orchestrator.handle({ type: "order_created", id: "n1", effectiveTime: 1, orderId: "N1", nodeId: "X", demand: 1000 });
+    expect(stateOf(engine, "N1")).toBe("unassigned");
     const created = orchestrator.handle(cancel(2, "N1"));
     expect(created.repair).toMatchObject({ cancellation: { kind: "off_route", removedFromPool: false } });
     expectClean(created);
-    expect(stateOf(engine, "N1")).toBe("absent");
+    expect(stateOf(engine, "N1")).toBe("cancelled");
   });
 
   it("a held (UNREACHABLE) order: cancelled in the engine, removed from the held set", () => {

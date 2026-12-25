@@ -432,7 +432,7 @@ describe("no-op, order_created and rejected events", () => {
     expect(after.routes[0] === before.routes[0]).toBe(true);
   });
 
-  it("order_created is registered but not inserted (deferred)", () => {
+  it("order_created for a node nobody can reach is registered and waits (M10)", () => {
     const { engine, orchestrator } = harness();
     const before = engine.getRouteProgressSnapshot().routes[0];
 
@@ -446,9 +446,11 @@ describe("no-op, order_created and rejected events", () => {
     });
 
     expect(result.processing.status).toBe("applied");
-    expect(result.repair).toEqual({
-      status: "skipped",
-      reason: "ORDER_INSERTION_DEFERRED",
+    expect(result.repair).toMatchObject({
+      status: "new_order",
+      newOrder: { orderId: "N1", kind: "waiting" },
+      unassignedOrders: ["N1"],
+      invariants: { violations: [] },
     });
     expect(engine.getRouteProgressSnapshot().routes[0] === before).toBe(true);
     expect(orchestrator.getOrders().map((o) => o.id)).toContain("N1");

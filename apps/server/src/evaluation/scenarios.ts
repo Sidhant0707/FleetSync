@@ -7,9 +7,8 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  * plan's undisturbed run, so they hit edges the plan really uses in the
  * future, and are then applied identically to every strategy.
  *
- * Implemented scenario classes (new-order scenarios, S4, need a feature that is
- * deferred and are not evaluated; S6 is new in M7.5 and has no Notion ID of
- * its own):
+ * Implemented scenario classes (S6 is new in M7.5 and has no Notion ID of its
+ * own):
  *   S1_none            no disruption: quality baseline
  *   S2_closure         one future route edge closes at 25% of the makespan
  *   S2_multi_closure   three future route edges close at 20%, 35%, 50%
@@ -28,6 +27,10 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  *                      still serve at least one order strictly after that
  *                      instant, so it always leaves orders behind. No such
  *                      vehicle is an error.
+ *   S4_new_orders      ceil(10% of orders) new orders arrive one by one, evenly
+ *                      spread over 10% to 50% of the makespan (M10), each at a
+ *                      random node that has no order and is not the depot,
+ *                      with demand 1 to 3 like the original orders.
  */
 
 export const SCENARIOS = [
@@ -39,6 +42,7 @@ export const SCENARIOS = [
   "S2_retime",
   "S6_cancellation",
   "S3_breakdown",
+  "S4_new_orders",
 ] as const;
 
 export type ScenarioId = (typeof SCENARIOS)[number];
@@ -182,6 +186,34 @@ export function buildScenario(
       return [{ id: id(), type: "vehicle_broken_down", effectiveTime: time, vehicleId }];
     }
 
+    case "S4_new_orders": {
+      const count = Math.ceil(instance.orders.length * 0.1);
+      const taken = new Set([instance.depot.nodeId, ...instance.orders.map((o) => o.nodeId)]);
+      const free = allNodeIds(instance.buildGraph())
+        .filter((nodeId) => !taken.has(nodeId))
+        .sort();
+      if (free.length < count) {
+        throw new Error(
+          `S4_new_orders needs ${String(count)} free nodes, but tier ${instance.tier} seed ${String(instance.seed)} has ${String(free.length)}`,
+        );
+      }
+      const events: OperationalEvent[] = [];
+      for (let k = 0; k < count; k++) {
+        const [nodeId] = free.splice(Math.floor(random() * free.length), 1);
+        if (nodeId !== undefined) {
+          events.push({
+            id: id(),
+            type: "order_created",
+            effectiveTime: at(0.1 + (count === 1 ? 0 : (0.4 * k) / (count - 1))),
+            orderId: `new${String(k + 1).padStart(3, "0")}`,
+            nodeId,
+            demand: 1 + Math.floor(random() * 3),
+          });
+        }
+      }
+      return events;
+    }
+
     case "S2_isolation": {
       const time = at(0.25);
       const orderNodes = new Set(instance.orders.map((o) => o.nodeId));
@@ -205,16 +237,20 @@ export function buildScenario(
   }
 }
 
-function allEdgeIds(graph: ReturnType<BenchmarkInstance["buildGraph"]>): string[] {
+/** Every node of a generated grid is named n<r>_<c>. */
+function allNodeIds(graph: ReturnType<BenchmarkInstance["buildGraph"]>): string[] {
   const ids: string[] = [];
-  // Every node of a generated grid is named n<r>_<c>; walk outgoing edges.
   for (let r = 0; r < 64; r++) {
     for (let c = 0; c < 64; c++) {
       const nodeId = `n${String(r)}_${String(c)}`;
       if (graph.hasNode(nodeId)) {
-        ids.push(...graph.getOutgoingEdges(nodeId).map((e) => e.id));
+        ids.push(nodeId);
       }
     }
   }
   return ids;
+}
+
+function allEdgeIds(graph: ReturnType<BenchmarkInstance["buildGraph"]>): string[] {
+  return allNodeIds(graph).flatMap((nodeId) => graph.getOutgoingEdges(nodeId).map((e) => e.id));
 }

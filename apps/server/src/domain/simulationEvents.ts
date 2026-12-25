@@ -4,7 +4,8 @@
  * The seven Phase 2 events, plus `vehicle.blocked` / `vehicle.unblocked`
  * (Phase 3, M4), emitted only with closedEdgePolicy "block",
  * `order.skipped` (Phase 3, M7.1), emitted when a vehicle reaches a stop whose
- * service was cancelled, and `vehicle.broken_down` (Phase 3, M9).
+ * service was cancelled, `vehicle.broken_down` (Phase 3, M9), and
+ * `vehicle.dispatched` (Phase 3, M10).
  *
  * Every event carries a monotonic `seq` assigned by the log, so the log is a
  * total order and never needs re-sorting.
@@ -20,6 +21,7 @@ export type SimulationEventType =
   | "vehicle.blocked"
   | "vehicle.unblocked"
   | "vehicle.broken_down"
+  | "vehicle.dispatched"
   | "simulation.completed";
 
 interface SimulationEventBase<TType extends SimulationEventType> {
@@ -128,6 +130,19 @@ export interface VehicleStoppedEvent
   readonly releasedOrderIds: readonly string[];
 }
 
+/**
+ * A vehicle that was parked at the depot leaves with its first route (M10).
+ * `vehicle.departed` follows immediately, as for every other vehicle.
+ */
+export interface VehicleDispatchedEvent
+  extends SimulationEventBase<"vehicle.dispatched"> {
+  readonly vehicleId: string;
+  readonly routeId: string;
+  readonly depotNodeId: string;
+  /** Its orders, in visiting order. */
+  readonly orderIds: readonly string[];
+}
+
 export interface SimulationCompletedEvent
   extends SimulationEventBase<"simulation.completed"> {
   readonly servedOrderCount: number;
@@ -145,6 +160,7 @@ export type SimulationEvent =
   | VehicleBlockedEvent
   | VehicleUnblockedEvent
   | VehicleStoppedEvent
+  | VehicleDispatchedEvent
   | SimulationCompletedEvent;
 
 type WithoutSeq<TEvent> = TEvent extends SimulationEvent
