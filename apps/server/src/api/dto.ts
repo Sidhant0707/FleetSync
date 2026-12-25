@@ -301,6 +301,7 @@ export function toEventDto(
       };
 
     case "vehicle.route_completed":
+    case "vehicle.dispatched":
       return {
         ...base,
         vehicleId: event.vehicleId,

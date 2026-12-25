@@ -152,15 +152,17 @@ describe("OperationalEventOrchestrator: order cancellation (M7.4)", () => {
     expect(w.engine.getState().completedAtSimTime).toBe(12);
   });
 
-  it("cancels a created order that is on no route", () => {
-    const w = world();
-    handle(w, { type: "order_created", id: "n1", effectiveTime: 1, orderId: "N1", nodeId: "X", demand: 1 });
-    const result = handle(w, cancel(2, "N1"));
+  it("cancels a created order: off route while it waits, spliced out once it was inserted (M10)", () => {
+    for (const [demand, kind] of [[100, "off_route"], [1, "spliced"]] as const) {
+      const w = world();
+      handle(w, { type: "order_created", id: "n1", effectiveTime: 1, orderId: "N1", nodeId: "X", demand });
+      const result = handle(w, cancel(2, "N1"));
 
-    expect(result.repair).toMatchObject({ cancellation: { kind: "off_route", orderId: "N1", removedFromPool: false } });
-    expect(statuses(w)).toMatchObject({ N1: "cancelled" });
-    runChecked(w, 20);
-    expect(delivered(w)).toEqual(["A", "B", "C"]);
+      expect(result.repair).toMatchObject({ cancellation: { kind, orderId: "N1" }, unassignedOrders: [] });
+      expect(statuses(w)).toMatchObject({ N1: "cancelled" });
+      runChecked(w, 20);
+      expect(delivered(w)).toEqual(["A", "B", "C"]);
+    }
   });
 
   it("removes a cancelled order from the UNREACHABLE pool; a later reopening does not bring it back", () => {

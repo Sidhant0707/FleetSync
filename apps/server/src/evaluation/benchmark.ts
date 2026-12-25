@@ -29,6 +29,11 @@ import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
  *   breakdown (M9, S3)   orders the broken vehicle left (released), how many of
  *                        them another vehicle took, and how many stayed
  *                        unassigned, for static-only, cold and fleetsync
+ *   new orders (M10, S4) how many new orders were delivered, how many stayed
+ *                        unassigned, vehicles sent out, and the mean time from
+ *                        arrival to delivery (delivered ones only)
+ *   product policies (M10) fleetsync vs fleetsync_full, paired by seed, in the
+ *                        same form as the M8.5 comparison
  * BenchmarkCost (secondary, Notion policy weights; lateness is N/A because
  * time windows are not implemented): travel + 30 x (vehicles used - 1)
  * + 5 x stop churn.
@@ -95,6 +100,8 @@ export const CSV_COLUMNS = [
   "unassignedOrders", "releasedOrders", "poolInsertions",
   // M9 (appended; 0 without a breakdown)
   "brokenVehicles",
+  // M10 (appended; 0 without a new order or a vehicle sent out)
+  "createdOrders", "createdDelivered", "createdWaitTotal", "dispatchedVehicles", "dispatchedOrders",
 ] as const;
 
 export function toCsv(rows: readonly BenchmarkRow[]): string {
@@ -231,32 +238,50 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
         const total = (strategy: StrategyId, f: (r: BenchmarkRow) => number): string =>
           String(cell.filter((r) => r.strategy === strategy).reduce((a, r) => a + f(r), 0));
         const line = (strategy: StrategyId): string =>
-          `${strategy} ${total(strategy, (r) => r.releasedOrders)}/${total(strategy, (r) => r.poolInsertions)}/${total(strategy, (r) => r.unassignedOrders)}`;
+          `${strategy} ${total(strategy, (r) => r.releasedOrders)}/${total(strategy, (r) => r.poolInsertions + r.dispatchedOrders)}/${total(strategy, (r) => r.unassignedOrders)}`;
         derived.push(
-          `broken-down vehicles = ${String(broken)}; orders released/reassigned/left unassigned: ${(["static_only", "cold", "fleetsync"] as const).map(line).join(", ")}`,
+          `broken-down vehicles = ${String(broken)}; orders released/reassigned/left unassigned: ${(["static_only", "cold", "fleetsync", "fleetsync_full"] as const).map(line).join(", ")}`,
+        );
+      }
+      if (so.some((r) => r.createdOrders > 0)) {
+        const line = (strategy: StrategyId): string => {
+          const runs = cell.filter((r) => r.strategy === strategy);
+          const sum = (f: (r: BenchmarkRow) => number): number => runs.reduce((a, r) => a + f(r), 0);
+          const delivered = sum((r) => r.createdDelivered);
+          const wait = delivered === 0 ? "N/A" : (sum((r) => r.createdWaitTotal) / delivered).toFixed(1);
+          return `${strategy} ${String(delivered)}/${String(sum((r) => r.unassignedOrders))}/${String(sum((r) => r.dispatchedVehicles))}/${wait}`;
+        };
+        derived.push(
+          `new orders = ${String(so.reduce((a, r) => a + r.createdOrders, 0))}; delivered/left unassigned/vehicles sent out/mean time to delivery: ${(["static_only", "cold", "fleetsync", "fleetsync_full"] as const).map(line).join(", ")}`,
         );
       }
       out.push("", `Derived: ${derived.join("; ")}.`, "");
-      out.push(...reassignmentSection(cell));
+      out.push(...pairedSection(cell, "fleetsync_reassign", "Reassignment (M8.5)", "reassign"));
+      out.push(...pairedSection(cell, "fleetsync_full", "Product policies (M10)", "full"));
     }
   }
   return `${out.join("\n")}\n`;
 }
 
 /**
- * M8.5: fleetsync vs fleetsync_reassign in one cell, paired by seed
+ * fleetsync vs one of its other configurations in one cell, paired by seed
  * (design frozen in M8.5-BENCHMARK.md). Descriptive only.
  */
-function reassignmentSection(cell: readonly BenchmarkRow[]): string[] {
+function pairedSection(
+  cell: readonly BenchmarkRow[],
+  strategy: StrategyId,
+  title: string,
+  label: string,
+): string[] {
   const keep = cell.filter((r) => r.strategy === "fleetsync");
-  const reassign = cell.filter((r) => r.strategy === "fleetsync_reassign");
-  if (keep.length === 0 || reassign.length === 0) return [];
+  const other = cell.filter((r) => r.strategy === strategy);
+  if (keep.length === 0 || other.length === 0) return [];
   const unserved = (r: BenchmarkRow): number => r.unreachable + r.unassignedOrders;
   const out = [
-    "| Reassignment (M8.5) | Service rate % | Unserved | Releases | Pool insertions | Customer reassignment % | Latency p50 ms | Latency p95 ms |",
+    `| ${title} | Service rate % | Unserved | Releases | Pool insertions | Customer reassignment % | Latency p50 ms | Latency p95 ms |`,
     "|---|---|---|---|---|---|---|---|",
   ];
-  for (const runs of [keep, reassign]) {
+  for (const runs of [keep, other]) {
     const lat = runs.flatMap((r) => r.latenciesMs);
     const sum = (f: (r: BenchmarkRow) => number): number => runs.reduce((a, r) => a + f(r), 0);
     const comparable = sum((r) => r.comparableOrders);
@@ -269,7 +294,7 @@ function reassignmentSection(cell: readonly BenchmarkRow[]): string[] {
   let same = 0;
   const deliveredDiff: number[] = [];
   const travelDiff: number[] = [];
-  for (const r of reassign) {
+  for (const r of other) {
     const k = keep.find((x) => x.seed === r.seed);
     if (k === undefined) continue;
     const d = r.delivered - k.delivered;
@@ -279,10 +304,11 @@ function reassignmentSection(cell: readonly BenchmarkRow[]): string[] {
     else same += 1;
     if (k.totalTravelTime > 0) travelDiff.push((100 * (r.totalTravelTime - k.totalTravelTime)) / k.totalTravelTime);
   }
+  const sentOut = other.reduce((a, r) => a + r.dispatchedVehicles, 0);
   const median = (v: readonly number[]): string => (v.length === 0 ? "N/A" : percentile(v, 50).toFixed(2));
   out.push(
     "",
-    `Paired by seed (reassign - keep): delivered more in ${String(more)}, fewer in ${String(fewer)}, same in ${String(same)} seeds; median delivered difference ${median(deliveredDiff)}; median travel difference ${median(travelDiff)}%.`,
+    `Paired by seed (${label} - keep): delivered more in ${String(more)}, fewer in ${String(fewer)}, same in ${String(same)} seeds; median delivered difference ${median(deliveredDiff)}; median travel difference ${median(travelDiff)}%.${sentOut === 0 ? "" : ` Vehicles sent out: ${String(sentOut)}.`}`,
     "",
   );
   return out;

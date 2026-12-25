@@ -90,8 +90,8 @@ import type { Order, Vehicle } from "./types.js";
  * ---------
  * The processor owns the operational registry the validator needs: orders,
  * vehicles and the IDs of processed events. `order_created` adds a `pending`
- * order to that registry only; the engine is not given the order and no route
- * is changed. `order_cancelled` (M7.2) marks the order `cancelled` in the
+ * order to that registry only; giving it to the engine and to a vehicle is the
+ * orchestrator's job (M10). `order_cancelled` (M7.2) marks the order `cancelled` in the
  * registry only: the processor does not touch any route, so an assigned order
  * is still on its vehicle's route afterwards. Removing it, or skipping its
  * service, is the orchestrator's job (M7.4). Cancelling an order whose stop

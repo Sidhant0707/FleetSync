@@ -347,7 +347,7 @@ function suffixHasClosedEdge(
 }
 
 /** Greedy nearest neighbour from `start`; ties by stop ID. */
-function nearestNeighbourOrder(
+export function nearestNeighbourOrder(
   start: string,
   stops: readonly SequenceStop[],
   cost: (from: string, to: string) => number,

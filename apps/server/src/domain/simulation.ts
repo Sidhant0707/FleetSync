@@ -292,6 +292,12 @@ export interface VehicleBreakdownRequest {
   /** The engine's own route object from the snapshot (compared by identity). */
   readonly expectedRoute: ExpandedRoute;
   readonly expectedVehicleState: VehicleSimulationState;
+  /**
+   * True: if this was the last active vehicle, do not complete the simulation
+   * yet, so that a parked vehicle can still be dispatched at this instant
+   * (M10). The caller must then call `completeIfIdle`. Default false.
+   */
+  readonly deferCompletion?: boolean;
 }
 
 export type VehicleBreakdownFailureReason =
@@ -314,6 +320,46 @@ export type VehicleBreakdownResult =
   | {
       readonly ok: false;
       readonly reason: VehicleBreakdownFailureReason;
+      readonly detail: string;
+    };
+
+/** A request to send a parked vehicle out of the depot (M10). */
+export interface VehicleDispatchRequest {
+  readonly expectedSimTime: number;
+  /**
+   * The vehicle's first route: version 1, from the depot to at least one stop
+   * and back, over open edges. Every stop's order must be unassigned.
+   */
+  readonly route: ExpandedRoute;
+  /**
+   * When true, a trip that ends at this very instant (an order at the depot
+   * itself) does not complete the simulation yet, so that further vehicles can
+   * be sent out. The caller must then call `completeIfIdle`. Default false.
+   */
+  readonly deferCompletion?: boolean;
+}
+
+export type VehicleDispatchFailureReason =
+  | "NOT_RUNNING"
+  | "UNKNOWN_VEHICLE"
+  | "STALE_SIM_TIME"
+  | "VEHICLE_ALREADY_ROUTED"
+  | "INVALID_ROUTE"
+  | "UNKNOWN_ORDER"
+  | "ORDER_CANCELLED"
+  | "ORDER_ASSIGNED_ELSEWHERE";
+
+export type VehicleDispatchResult =
+  | {
+      readonly ok: true;
+      /** The engine's own frozen copy, now committed. */
+      readonly route: ExpandedRoute;
+      /** `vehicle.dispatched`, then the departure and edge entry. */
+      readonly events: readonly SimulationEvent[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: VehicleDispatchFailureReason;
       readonly detail: string;
     };
 
@@ -363,7 +409,10 @@ export class SimulationEngine {
   readonly #closedEdgePolicy: ClosedEdgePolicy;
   readonly #clock: SimulationClock;
   readonly #log = new SimulationEventLog();
-  readonly #runtimes: readonly VehicleRuntime[];
+  /** Sorted by vehicleId. Replaced, never mutated, when a vehicle is dispatched. */
+  #runtimes: readonly VehicleRuntime[];
+  /** Every vehicle the engine was given, routed or parked at the depot (M10). */
+  readonly #knownVehicleIds: ReadonlySet<string>;
   #maxSteps: number;
   readonly #deliveries: OrderDeliveryRecord[] = [];
   /** M8.0: every registered order's current assignment. */
@@ -477,26 +526,7 @@ export class SimulationEngine {
 
       const expanded = expansion.expanded;
 
-      runtimes.push({
-        vehicleId: route.vehicleId,
-        expanded,
-        phase: "idle_at_depot",
-        currentNodeId: options.depot.nodeId,
-        currentEdgeId: null,
-        edgeElapsed: 0,
-        edgeDuration: null,
-        legIndex: 0,
-        edgeIndexInLeg: 0,
-        serviceElapsed: 0,
-        totalTravelTime: 0,
-        departedAtSimTime: null,
-        completedAtSimTime: null,
-        completedEdgeIds: [],
-        completedLegIndexes: [],
-        servedOrderIds: [],
-        skippedOrderIds: [],
-        pendingSkipOrderIds: [],
-      });
+      runtimes.push(newRuntime(expanded));
 
       for (const leg of expanded.legs) {
         transitionBudget += leg.edgeIds.length + 2;
@@ -504,6 +534,7 @@ export class SimulationEngine {
     }
 
     this.#runtimes = Object.freeze(runtimes);
+    this.#knownVehicleIds = new Set(vehiclesMap.keys());
 
     // M8.0: every known order is registered. Arrival orders of an initial
     // route are assigned to that vehicle; every other known order is
@@ -596,8 +627,8 @@ export class SimulationEngine {
   }
 
   /**
-   * Registers a new order as unassigned (M8.0; M10 uses it for created
-   * orders). Rejects an empty ID and an ID already registered in any state,
+   * Registers a new order as unassigned (M8.0; used for created orders since
+   * M10). Rejects an empty ID and an ID already registered in any state,
    * cancelled included, so a cancelled ID is never reused.
    */
   registerOrder(orderId: string): OrderAssignmentResult {
@@ -802,7 +833,8 @@ export class SimulationEngine {
    *
    * The staleness guards of plan replacement apply. A vehicle that completed
    * its route, or already broke down, is refused. Nothing changes on failure.
-   * If no other vehicle is still active, the simulation completes here.
+   * If no other vehicle is still active, the simulation completes here,
+   * unless `deferCompletion` is set.
    */
   breakDownVehicle(request: VehicleBreakdownRequest): VehicleBreakdownResult {
     if (this.#status !== "running") {
@@ -847,13 +879,123 @@ export class SimulationEngine {
       nodeId: runtime.currentNodeId,
       releasedOrderIds: Object.freeze([...released]),
     });
-    this.#settle();
+    this.#settle(request.deferCompletion !== true);
 
     return Object.freeze({
       ok: true,
       releasedOrderIds: Object.freeze(released),
       events: this.#log.since(from),
     });
+  }
+
+  /**
+   * Sends a parked vehicle out of the depot with its first route (Phase 3,
+   * M10). The vehicle must be one the engine was given at construction and
+   * must not have had a route yet: a vehicle that completed its route or broke
+   * down is never sent out again.
+   *
+   * The route is checked with the same structural rules as a plan replacement
+   * (numbered and chained legs from the depot and back, kinds, sequence
+   * numbers, open and contiguous edges, no order twice), and every order on it
+   * must be unassigned. On success, in one operation, the orders become
+   * assigned to the vehicle and it departs at the current instant. Nothing
+   * changes on failure. Capacity is the planner's concern, as everywhere.
+   */
+  dispatchVehicle(request: VehicleDispatchRequest): VehicleDispatchResult {
+    const { route } = request;
+    if (this.#status !== "running") {
+      return dispatchFailure(
+        "NOT_RUNNING",
+        `Vehicles can only be dispatched while the simulation is running (status: ${this.#status})`,
+      );
+    }
+    if (this.#clock.simTime !== request.expectedSimTime) {
+      return dispatchFailure(
+        "STALE_SIM_TIME",
+        `Planned at simTime ${String(request.expectedSimTime)} but the engine is at ${String(this.#clock.simTime)}`,
+      );
+    }
+    if (!this.#knownVehicleIds.has(route.vehicleId)) {
+      return dispatchFailure("UNKNOWN_VEHICLE", `No vehicle ${route.vehicleId} in this simulation`);
+    }
+    if (this.#runtimes.some((runtime) => runtime.vehicleId === route.vehicleId)) {
+      return dispatchFailure(
+        "VEHICLE_ALREADY_ROUTED",
+        `Vehicle ${route.vehicleId} already has or had a route`,
+      );
+    }
+    if (route.routeId.length === 0 || this.#runtimes.some((r) => r.expanded.routeId === route.routeId)) {
+      return dispatchFailure("INVALID_ROUTE", `Route ID ${route.routeId} is empty or already in use`);
+    }
+    if (route.legs.length < 2) {
+      return dispatchFailure("INVALID_ROUTE", `Route ${route.routeId} serves no order`);
+    }
+
+    // A first route is a replacement of "version 0", an empty plan at the
+    // depot with nothing committed, so exactly one set of rules applies.
+    const problem = checkPlanReplacement(
+      emptyRouteAtDepot(route, this.#depotNodeId),
+      route,
+      { legIndex: 0, edgeIndexInLeg: 0 },
+      this.#graph,
+    );
+    if (problem !== null) {
+      return dispatchFailure("INVALID_ROUTE", problem);
+    }
+
+    const orderIds = route.legs.flatMap((leg) => (leg.arrivalOrderId === null ? [] : [leg.arrivalOrderId]));
+    for (const orderId of orderIds) {
+      const entry = this.#assignments.get(orderId);
+      if (entry === undefined) {
+        return dispatchFailure("UNKNOWN_ORDER", `Order ${orderId} is not registered`);
+      }
+      if (entry.state === "cancelled") {
+        return dispatchFailure("ORDER_CANCELLED", `Order ${orderId} is cancelled`);
+      }
+      if (entry.state === "assigned") {
+        return dispatchFailure(
+          "ORDER_ASSIGNED_ELSEWHERE",
+          `Order ${orderId} is assigned to vehicle ${String(entry.vehicleId)}`,
+        );
+      }
+    }
+
+    // Everything is validated: commit the orders and the vehicle together.
+    for (const orderId of orderIds) {
+      this.#assignments.set(orderId, { state: "assigned", vehicleId: route.vehicleId });
+    }
+    const runtime = newRuntime(freezeExpandedRoute(route));
+    this.#runtimes = Object.freeze(
+      [...this.#runtimes, runtime].sort((a, b) => compareIds(a.vehicleId, b.vehicleId)),
+    );
+    this.#maxSteps = this.#transitionBudget();
+
+    const from = this.#log.size;
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "vehicle.dispatched",
+      vehicleId: runtime.vehicleId,
+      routeId: runtime.expanded.routeId,
+      depotNodeId: this.#depotNodeId,
+      orderIds: Object.freeze(orderIds),
+    });
+    this.#beginLeg(runtime);
+    this.#settle(request.deferCompletion !== true);
+
+    return Object.freeze({ ok: true, route: runtime.expanded, events: this.#log.since(from) });
+  }
+
+  /**
+   * Completes the simulation if it is running and no vehicle is active any
+   * more (M10). Needed only after a request with `deferCompletion`; at any
+   * other time the engine has already settled and this is a no-op.
+   */
+  completeIfIdle(): readonly SimulationEvent[] {
+    const from = this.#log.size;
+    if (this.#status === "running") {
+      this.#settle();
+    }
+    return this.#log.since(from);
   }
 
   /**
@@ -1460,8 +1602,11 @@ export class SimulationEngine {
    * re-selected each iteration — so a vehicle cascades through zero-duration
    * legs and zero service time completely before the next vehicle is touched,
    * without ever needing another advanceBy call.
+   *
+   * With `complete` false the simulation stays running even if no vehicle is
+   * active any more (M10, `deferCompletion`).
    */
-  #settle(): void {
+  #settle(complete = true): void {
     let steps = 0;
 
     while (true) {
@@ -1483,6 +1628,7 @@ export class SimulationEngine {
     }
 
     if (
+      complete &&
       this.#status === "running" &&
       this.#runtimes.every(
         (runtime) => runtime.phase === "completed" || runtime.phase === "broken_down",
@@ -1869,6 +2015,60 @@ export class SimulationEngine {
       completedAtSimTime: runtime.completedAtSimTime,
     });
   }
+}
+
+/** A vehicle at the depot, about to start its route. */
+function newRuntime(expanded: ExpandedRoute): VehicleRuntime {
+  return {
+    vehicleId: expanded.vehicleId,
+    expanded,
+    phase: "idle_at_depot",
+    currentNodeId: expanded.depotNodeId,
+    currentEdgeId: null,
+    edgeElapsed: 0,
+    edgeDuration: null,
+    legIndex: 0,
+    edgeIndexInLeg: 0,
+    serviceElapsed: 0,
+    totalTravelTime: 0,
+    departedAtSimTime: null,
+    completedAtSimTime: null,
+    completedEdgeIds: [],
+    completedLegIndexes: [],
+    servedOrderIds: [],
+    skippedOrderIds: [],
+    pendingSkipOrderIds: [],
+  };
+}
+
+/** "Version 0" of a first route: nothing planned, nothing committed (M10). */
+function emptyRouteAtDepot(route: ExpandedRoute, depotNodeId: string): ExpandedRoute {
+  return {
+    routeId: route.routeId,
+    vehicleId: route.vehicleId,
+    version: 0,
+    depotNodeId,
+    legs: [
+      {
+        legIndex: 0,
+        kind: "stop_to_depot",
+        fromNodeId: depotNodeId,
+        toNodeId: depotNodeId,
+        arrivalOrderId: null,
+        arrivalSequenceNo: null,
+        edgeIds: [],
+        duration: 0,
+      },
+    ],
+    totalTravelTime: 0,
+  };
+}
+
+function dispatchFailure(
+  reason: VehicleDispatchFailureReason,
+  detail: string,
+): VehicleDispatchResult {
+  return Object.freeze({ ok: false, reason, detail });
 }
 
 function breakdownFailure(

@@ -27,7 +27,8 @@ import type { Order, Vehicle } from "./types.js";
  *                     leg's edges exist and form a contiguous path from its
  *                     start to its end, every leg but the last arrives at an
  *                     order, the last returns to the depot, kinds match and
- *                     arrival sequence numbers are 1..n.
+ *                     arrival sequence numbers are 1..n. Every leg that
+ *                     arrives at an order ends at that order's node (M10).
  *   UNIQUE_ASSIGNMENT no order is on two routes, twice on one route, or both
  *                     on a route and held in the UNREACHABLE pool.
  *   CAPACITY          route orders plus orders held for that vehicle do not
@@ -222,6 +223,13 @@ export function checkFleetInvariants(
     for (const leg of plannedLegs(route, state)) {
       if (leg.arrivalOrderId === null) {
         continue;
+      }
+      const nodeId = input.orders.find((o) => o.id === leg.arrivalOrderId)?.nodeId;
+      if (nodeId !== undefined && nodeId !== leg.toNodeId) {
+        fail(
+          "ROUTE_STRUCTURE",
+          `Route ${route.routeId} serves order ${leg.arrivalOrderId} at ${leg.toNodeId}, but it is at ${nodeId}`,
+        );
       }
       const previous = owner.get(leg.arrivalOrderId);
       if (previous !== undefined) {
