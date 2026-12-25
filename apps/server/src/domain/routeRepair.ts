@@ -39,6 +39,7 @@ import type { Order, RoadEdge, Vehicle } from "./types.js";
  *   blocked      the refused edge                    the node it waits at
  *   idle         first edge of the route             the depot
  *   completed    none                                none
+ *   broken_down  none                                none
  *
  * Which legs are repaired
  * -----------------------

@@ -3,8 +3,9 @@ import {
   type RouteEdgePosition,
 } from "./affectedEntities.js";
 import type { RoadGraph } from "./RoadGraph.js";
-import type { ExpandedRoute, RouteLegKind } from "./routeExpansion.js";
+import type { ExpandedRoute, RouteLeg, RouteLegKind } from "./routeExpansion.js";
 import type {
+  OrderAssignment,
   OrderDeliveryRecord,
   RouteProgressSnapshot,
   VehicleSimulationState,
@@ -45,6 +46,45 @@ import type { Order, Vehicle } from "./types.js";
  *                         is on a route only as a skipped or pending-skip stop.
  *                     A contradiction is reported even when the derived
  *                     display status hides it (e.g. cancelled and served).
+ *                     With `assignments` (M8.1) also: an unassigned-pool
+ *                     order is not delivered, and the registry's
+ *                     cancellations agree with the engine map.
+ *   ASSIGNMENT_CONSISTENCY (M8.1, checked only when `assignments` is given)
+ *                     the engine's assignment map agrees with where every
+ *                     order is, in both directions. Locations: on a route
+ *                     ahead (legs not passed), pending a skip there, held
+ *                     (UNREACHABLE), served, skipped, unassigned pool.
+ *                       assigned to V  exactly one of: ahead on V's route
+ *                                      (not pending a skip), held by V,
+ *                                      served by V;
+ *                       unassigned     nowhere, or only in the unassigned
+ *                                      pool (exactly there when a pool is
+ *                                      given);
+ *                       cancelled      nowhere, or exactly one of: pending a
+ *                                      skip, skipped;
+ *                     an order located somewhere but absent from the map is
+ *                     a violation too.
+ *   VEHICLE_STATUS    (M9) a broken-down vehicle is out of service: no order
+ *                     is held for it and it has no pending skip. With
+ *                     `brokenDownVehicleIds` (the registry's breakdowns) also:
+ *                     every vehicle the engine stopped is in that set, and
+ *                     every routed vehicle in it is broken down in the engine
+ *                     or had already completed its route.
+ *
+ * Broken-down vehicles (M9): the legs such a vehicle never finished are the
+ * record of an abandoned plan. Their orders were released, so they are not a
+ * location of anything: UNIQUE_ASSIGNMENT, CAPACITY, ORDER_STATUS and
+ * ASSIGNMENT_CONSISTENCY ignore them. COMMITMENT and ROUTE_STRUCTURE still
+ * apply to the whole route. An order still assigned to a broken-down vehicle
+ * that it did not serve is therefore an ASSIGNMENT_CONSISTENCY violation.
+ *
+ * UNIQUE_ASSIGNMENT also covers the unassigned pool (M8.1): an order on a
+ * route, or held, and in the pool is a violation. An order in two
+ * UNREACHABLE pools cannot be represented (`heldOrders` maps each order to
+ * one vehicle).
+ * CAPACITY with `assignments` (M8.1) uses the engine map: the demand of every
+ * order assigned to the vehicle (served included; unassigned and cancelled
+ * never count).
  *
  * Hazards are reported separately and are not violations: a closed edge in a
  * vehicle's modifiable suffix is a known, explicit state after a failed
@@ -57,7 +97,9 @@ export type FleetInvariant =
   | "ROUTE_STRUCTURE"
   | "UNIQUE_ASSIGNMENT"
   | "CAPACITY"
-  | "ORDER_STATUS";
+  | "ORDER_STATUS"
+  | "ASSIGNMENT_CONSISTENCY"
+  | "VEHICLE_STATUS";
 
 export interface FleetInvariantViolation {
   readonly invariant: FleetInvariant;
@@ -83,6 +125,12 @@ export interface FleetInvariantInput {
    * ORDER_STATUS is checked; when omitted it is skipped.
    */
   readonly deliveries?: readonly OrderDeliveryRecord[];
+  /** The engine's assignment map (getOrderAssignments). Enables M8.1 checks. */
+  readonly assignments?: readonly OrderAssignment[];
+  /** The orchestrator's unassigned pool (M8). */
+  readonly unassignedOrders?: ReadonlySet<string>;
+  /** Vehicles with an applied breakdown, from the event registry (M9). */
+  readonly brokenDownVehicleIds?: ReadonlySet<string>;
 }
 
 export interface FleetInvariantReport {
@@ -119,6 +167,29 @@ export function checkFleetInvariants(
   )) {
     owner.set(orderId, `UNREACHABLE pool of ${vehicleId}`);
   }
+  for (const orderId of [...(input.unassignedOrders ?? [])].sort(compareIds)) {
+    const previous = owner.get(orderId);
+    if (previous !== undefined) {
+      violations.push({
+        invariant: "UNIQUE_ASSIGNMENT",
+        vehicleId: null,
+        detail: `Order ${orderId} is in the unassigned pool and on ${previous}`,
+      });
+    }
+    owner.set(orderId, "the unassigned pool");
+  }
+  const assignedDemand = new Map<string, number>();
+  if (input.assignments !== undefined) {
+    for (const entry of input.assignments) {
+      if (entry.state === "assigned" && entry.vehicleId !== null) {
+        const order = input.orders.find((o) => o.id === entry.orderId);
+        assignedDemand.set(
+          entry.vehicleId,
+          (assignedDemand.get(entry.vehicleId) ?? 0) + (order?.demand ?? 0),
+        );
+      }
+    }
+  }
 
   for (const route of routes) {
     const vehicleId = route.vehicleId;
@@ -148,7 +219,7 @@ export function checkFleetInvariants(
 
     // UNIQUE_ASSIGNMENT and CAPACITY
     let demand = 0;
-    for (const leg of route.legs) {
+    for (const leg of plannedLegs(route, state)) {
       if (leg.arrivalOrderId === null) {
         continue;
       }
@@ -170,6 +241,9 @@ export function checkFleetInvariants(
       }
     }
 
+    if (input.assignments !== undefined) {
+      demand = assignedDemand.get(vehicleId) ?? 0;
+    }
     const vehicle = input.vehicles.find((v) => v.id === vehicleId);
     if (vehicle === undefined) {
       fail("CAPACITY", `Unknown vehicle ${vehicleId}`);
@@ -204,9 +278,23 @@ export function checkFleetInvariants(
     }
   }
 
+  violations.push(...vehicleStatusViolations(routes, states, held, input.brokenDownVehicleIds));
   if (input.deliveries !== undefined) {
     violations.push(
       ...orderStatusViolations(routes, states, input.deliveries, cancelled, held),
+    );
+  }
+  if (input.assignments !== undefined) {
+    violations.push(
+      ...assignmentViolations(
+        routes,
+        states,
+        held,
+        input.unassignedOrders,
+        input.assignments,
+        input.orders,
+        input.deliveries,
+      ),
     );
   }
 
@@ -231,6 +319,58 @@ export function checkFleetInvariants(
     violations: Object.freeze(violations.map((v) => Object.freeze(v))),
     hazards: Object.freeze(hazards.map((h) => Object.freeze(h))),
   });
+}
+
+/**
+ * The legs of a route that are somebody's plan or history: all of them, or
+ * for a broken-down vehicle (M9) only the ones whose stop it passed.
+ */
+function plannedLegs(
+  route: ExpandedRoute,
+  state: VehicleSimulationState | undefined,
+): readonly RouteLeg[] {
+  return state?.phase === "broken_down" ? route.legs.slice(0, state.legIndex) : route.legs;
+}
+
+/** True when the vehicle will not reach any further stop. */
+function isOutOfService(state: VehicleSimulationState): boolean {
+  return state.phase === "completed" || state.phase === "broken_down";
+}
+
+function vehicleStatusViolations(
+  routes: readonly ExpandedRoute[],
+  states: ReadonlyMap<string, VehicleSimulationState>,
+  held: ReadonlyMap<string, string>,
+  registry: ReadonlySet<string> | undefined,
+): FleetInvariantViolation[] {
+  const found: FleetInvariantViolation[] = [];
+  for (const { vehicleId } of routes) {
+    const state = states.get(vehicleId);
+    if (state === undefined) {
+      continue; // reported as COMMITMENT
+    }
+    const fail = (detail: string): void => {
+      found.push({ invariant: "VEHICLE_STATUS", vehicleId, detail });
+    };
+
+    if (state.phase === "broken_down") {
+      const kept = [...held].filter(([, holder]) => holder === vehicleId).map(([id]) => id);
+      if (kept.length > 0) {
+        fail(`Broken-down vehicle ${vehicleId} still holds [${kept.sort(compareIds).join(", ")}]`);
+      }
+      if (state.pendingSkipOrderIds.length > 0) {
+        fail(
+          `Broken-down vehicle ${vehicleId} still has pending skips [${state.pendingSkipOrderIds.join(", ")}]`,
+        );
+      }
+      if (registry !== undefined && !registry.has(vehicleId)) {
+        fail(`Vehicle ${vehicleId} is broken down in the engine but not in the registry`);
+      }
+    } else if (registry?.has(vehicleId) === true && state.phase !== "completed") {
+      fail(`Vehicle ${vehicleId} is broken down in the registry but ${state.phase} in the engine`);
+    }
+  }
+  return found;
 }
 
 /** Expected kind of leg `legIndex` in a route of `legCount` legs. */
@@ -358,7 +498,7 @@ function orderStatusViolations(
     }
 
     const ahead = new Set(
-      state.phase === "completed"
+      isOutOfService(state)
         ? []
         : route.legs
             .slice(state.phase === "servicing" ? state.legIndex + 1 : state.legIndex)
@@ -371,7 +511,7 @@ function orderStatusViolations(
       }
     }
 
-    for (const leg of route.legs) {
+    for (const leg of plannedLegs(route, state)) {
       const orderId = leg.arrivalOrderId;
       if (orderId === null || !cancelled.has(orderId)) {
         continue;
@@ -382,6 +522,104 @@ function orderStatusViolations(
           `Cancelled order ${orderId} is on route ${route.routeId} without being skipped or pending a skip`,
         );
       }
+    }
+  }
+
+  return found;
+}
+
+function assignmentViolations(
+  routes: readonly ExpandedRoute[],
+  states: ReadonlyMap<string, VehicleSimulationState>,
+  held: ReadonlyMap<string, string>,
+  pool: ReadonlySet<string> | undefined,
+  assignments: readonly OrderAssignment[],
+  orders: readonly Order[],
+  deliveries: readonly OrderDeliveryRecord[] | undefined,
+): FleetInvariantViolation[] {
+  const found: FleetInvariantViolation[] = [];
+  const fail = (invariant: FleetInvariant, vehicleId: string | null, detail: string): void => {
+    found.push({ invariant, vehicleId, detail });
+  };
+
+  // Every location of every order, as "kind:vehicleId" (or "pool").
+  const locations = new Map<string, string[]>();
+  const at = (orderId: string, where: string): void => {
+    const list = locations.get(orderId) ?? [];
+    list.push(where);
+    locations.set(orderId, list);
+  };
+  for (const route of routes) {
+    const state = states.get(route.vehicleId);
+    if (state === undefined) {
+      continue; // reported as COMMITMENT
+    }
+    const pending = new Set(state.pendingSkipOrderIds);
+    if (!isOutOfService(state)) {
+      for (const leg of route.legs.slice(state.legIndex)) {
+        if (leg.arrivalOrderId !== null) {
+          const kind = pending.has(leg.arrivalOrderId) ? "pending" : "route";
+          at(leg.arrivalOrderId, `${kind}:${route.vehicleId}`);
+        }
+      }
+    }
+    for (const orderId of state.servedOrderIds) at(orderId, `served:${route.vehicleId}`);
+    for (const orderId of state.skippedOrderIds) at(orderId, `skipped:${route.vehicleId}`);
+  }
+  for (const [orderId, vehicleId] of held) at(orderId, `held:${vehicleId}`);
+  for (const orderId of pool ?? []) at(orderId, "pool");
+
+  const byId = new Map(assignments.map((a) => [a.orderId, a]));
+  const ids = [...new Set([...byId.keys(), ...locations.keys()])].sort(compareIds);
+  for (const orderId of ids) {
+    const entry = byId.get(orderId);
+    const where = locations.get(orderId) ?? [];
+    const list = where.length === 0 ? "nowhere" : where.join(", ");
+    if (entry === undefined) {
+      fail("ASSIGNMENT_CONSISTENCY", null, `Order ${orderId} is at ${list} but not in the assignment map`);
+      continue;
+    }
+    if (entry.state === "assigned") {
+      const v = entry.vehicleId ?? "";
+      const valid = [`route:${v}`, `held:${v}`, `served:${v}`];
+      if (where.length !== 1 || !valid.includes(where[0] ?? "")) {
+        fail("ASSIGNMENT_CONSISTENCY", v, `Order ${orderId} is assigned to ${v} but is at ${list}`);
+      }
+    } else if (entry.state === "unassigned") {
+      const onlyPool = where.length === 1 && where[0] === "pool";
+      const ok = pool === undefined ? where.length === 0 || onlyPool : onlyPool;
+      if (!ok) {
+        fail("ASSIGNMENT_CONSISTENCY", null, `Order ${orderId} is unassigned but is at ${list}`);
+      }
+    } else {
+      const ok =
+        where.length === 0 ||
+        (where.length === 1 && /^(pending|skipped):/.test(where[0] ?? ""));
+      if (!ok) {
+        fail("ASSIGNMENT_CONSISTENCY", null, `Order ${orderId} is cancelled but is at ${list}`);
+      }
+    }
+  }
+
+  // ORDER_STATUS with the engine map: the pool holds only undelivered
+  // orders, and the registry's cancellations agree with the engine.
+  const deliveredIds = new Set((deliveries ?? []).map((d) => d.orderId));
+  for (const orderId of [...(pool ?? [])].sort(compareIds)) {
+    if (deliveredIds.has(orderId)) {
+      fail("ORDER_STATUS", null, `Unassigned order ${orderId} has a delivery record`);
+    }
+  }
+  for (const order of [...orders].sort((a, b) => compareIds(a.id, b.id))) {
+    const entry = byId.get(order.id);
+    if (entry === undefined) {
+      continue; // not registered with the engine (e.g. created, not yet inserted)
+    }
+    if ((order.status === "cancelled") !== (entry.state === "cancelled")) {
+      fail(
+        "ORDER_STATUS",
+        null,
+        `Order ${order.id} is ${order.status} in the registry but ${entry.state} in the engine`,
+      );
     }
   }
 

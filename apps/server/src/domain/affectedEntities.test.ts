@@ -1083,13 +1083,13 @@ describe("route input validation", () => {
     }
   });
 
-  it("returns a structured failure for the deferred event type instead of throwing", () => {
-    // order_cancelled is supported since M7.2; vehicle_broken_down is not.
-    const deferred = [
-      { id: "e2", type: "vehicle_broken_down", effectiveTime: 1, vehicleId: "v-a" },
+  it("returns a structured failure for an unknown event type instead of throwing", () => {
+    // Every operational event type is supported since M9 (vehicle_broken_down).
+    const unknown = [
+      { id: "e2", type: "vehicle_teleported", effectiveTime: 1, vehicleId: "v-a" },
     ] as unknown as AffectednessEvent[];
 
-    for (const event of deferred) {
+    for (const event of unknown) {
       expectFailure(
         identifyAffectedEntities(event, r1Input("idle")),
         "UNSUPPORTED_EVENT_TYPE",

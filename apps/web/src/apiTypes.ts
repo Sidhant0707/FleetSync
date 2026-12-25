@@ -65,7 +65,8 @@ export type VehiclePhase =
   | "traveling"
   | "servicing"
   | "blocked"
-  | "completed";
+  | "completed"
+  | "broken_down";
 
 export type SimulationStatus = "not_started" | "running" | "completed";
 

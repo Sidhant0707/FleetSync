@@ -2,6 +2,7 @@ import { identifyAffectedEntities } from "../domain/affectedEntities.js";
 import { OperationalEventOrchestrator } from "../domain/eventOrchestrator.js";
 import { planFallback } from "../domain/fallbackPlanner.js";
 import { checkFleetInvariants } from "../domain/fleetInvariants.js";
+import { planInsertion, planInsertionModeB } from "../domain/insertionPlanner.js";
 import type { OperationalEvent } from "../domain/operationalEvents.js";
 import { OperationalEventProcessor } from "../domain/operationalEventProcessor.js";
 import type { RoadGraph } from "../domain/RoadGraph.js";
@@ -34,9 +35,19 @@ import type { BenchmarkInstance } from "./instance.js";
  * cancelled orders excluded and then skips any cancelled stop it could not
  * remove (a committed one). FleetSync uses the orchestrator (M7.4). Cancelled
  * orders count neither as delivered nor as undelivered.
+ *
+ * Vehicle breakdown (M9, S3): in every strategy the engine stops the vehicle
+ * and its unserved orders become unassigned. Naive and static-only do not
+ * react, so those orders are lost. Cold first offers each one (ascending ID)
+ * to the vehicles still in service with the same insertion planner FleetSync
+ * uses (mode C, else mode B), then re-plans every vehicle from scratch as on
+ * any event. Cold has no inter-vehicle optimizer of its own, so S3 compares
+ * sequencing, latency and stability after the same kind of reassignment, not
+ * two ways of choosing the new vehicle. FleetSync uses the orchestrator (M9).
  */
 
-export const STRATEGIES = ["naive", "static_only", "cold", "fleetsync"] as const;
+/** fleetsync_reassign (M8.5): fleetsync with unreachablePolicy "reassign". */
+export const STRATEGIES = ["naive", "static_only", "cold", "fleetsync", "fleetsync_reassign"] as const;
 export type StrategyId = (typeof STRATEGIES)[number];
 
 export interface RunMetrics {
@@ -49,6 +60,17 @@ export interface RunMetrics {
    * stops that were driven to instead of removed from the plan.
    */
   readonly skippedStops: number;
+  /** Vehicles broken down at the end (M9). */
+  readonly brokenVehicles: number;
+  /** Orders assigned to no vehicle at the end, never delivered (M8.5). */
+  readonly unassignedOrders: number;
+  /**
+   * Orders that became unassigned: dropped orders a vehicle released (M8.5)
+   * and the unserved orders of a broken-down vehicle (M9).
+   */
+  readonly releasedOrders: number;
+  /** T3 insertions from the unassigned pool, modes C and B (M8.5). */
+  readonly poolInsertions: number;
   readonly delivered: number;
   /** Orders taken off routes as unreachable and still undelivered. */
   readonly unreachable: number;
@@ -118,8 +140,14 @@ export function runStrategy(
   engine.start();
 
   const orchestrator =
-    strategy === "fleetsync"
-      ? new OperationalEventOrchestrator({ engine, graph, orders: instance.orders, vehicles: instance.vehicles })
+    strategy === "fleetsync" || strategy === "fleetsync_reassign"
+      ? new OperationalEventOrchestrator({
+          engine,
+          graph,
+          orders: instance.orders,
+          vehicles: instance.vehicles,
+          ...(strategy === "fleetsync_reassign" ? { unreachablePolicy: "reassign" as const } : {}),
+        })
       : null;
   const processor =
     orchestrator === null
@@ -141,11 +169,21 @@ export function runStrategy(
   let fallbackEvents = 0;
   let affectingEvents = 0;
   let invariantViolations = 0;
+  let releasedOrders = 0;
+  let poolInsertions = 0;
 
   const held = (): ReadonlyMap<string, string> =>
     orchestrator !== null
       ? new Map(orchestrator.getUnreachableOrders().map((u) => [u.orderId, u.vehicleId]))
       : coldHeld;
+
+  const brokenDownVehicleIds = (): ReadonlySet<string> =>
+    new Set(
+      (orchestrator ?? processor)
+        ?.getVehicles()
+        .filter((v) => v.status === "broken_down")
+        .map((v) => v.id),
+    );
 
   /** Orders with derived statuses (cancellations included). */
   const currentOrders = (): readonly Order[] =>
@@ -163,7 +201,10 @@ export function runStrategy(
       orders: currentOrders(),
       vehicles: instance.vehicles,
       heldOrders: held(),
+      ...(orchestrator === null ? {} : { unassignedOrders: new Set(orchestrator.getUnassignedOrders()) }),
       deliveries: engine.getState().deliveries,
+      assignments: engine.getOrderAssignments(),
+      brokenDownVehicleIds: brokenDownVehicleIds(),
     }).violations.length;
   };
 
@@ -185,6 +226,22 @@ export function runStrategy(
       if (result.repair?.status === "cancellation" && result.repair.cancellation.kind === "replanned") {
         fallbackEvents += 1;
       }
+      if (
+        result.repair?.status === "completed" ||
+        result.repair?.status === "cancellation" ||
+        result.repair?.status === "breakdown"
+      ) {
+        for (const a of result.repair.assignments) {
+          if (a.kind === "released") releasedOrders += 1;
+          if (a.kind === "inserted") poolInsertions += 1;
+        }
+      }
+      if (
+        result.repair?.status === "breakdown" &&
+        result.repair.assignments.some((a) => a.kind === "inserted" && a.mode === "B")
+      ) {
+        fallbackEvents += 1;
+      }
     } else if (processor !== null) {
       const result = processor.process(event);
       if (result.status === "applied") {
@@ -192,9 +249,21 @@ export function runStrategy(
         // keeps status derivation out of the timed section.
         if (event.type === "order_cancelled") {
           processorCancelled.add(event.orderId);
-          coldHeld.delete(event.orderId);
+          // M8.1: a held (cold) or unassigned order is cancelled in the
+          // engine in one operation; the held set follows on success.
+          if (engine.cancelOrder(event.orderId).ok) {
+            coldHeld.delete(event.orderId);
+          }
+        }
+        if (event.type === "vehicle_broken_down") {
+          releasedOrders += stopVehicle(engine, event.vehicleId, coldHeld);
         }
         if (strategy === "cold") {
+          // Only a breakdown leaves cold with unassigned orders; without one
+          // this step must not add to cold's measured latency.
+          if (releasedOrders > 0) {
+            poolInsertions += insertUnassigned(engine, graph, instance);
+          }
           coldReplan(engine, graph, instance, coldHeld, [...processorCancelled]);
         }
         if (event.type === "road_reopened") {
@@ -216,7 +285,7 @@ export function runStrategy(
     const afterSnapshot = engine.getRouteProgressSnapshot();
     snapshot.routes.forEach((route, index) => {
       const state = snapshot.vehicleStates[index];
-      if (state === undefined || state.phase === "completed") return;
+      if (state === undefined || state.phase === "completed" || state.phase === "broken_down") return;
       activeRoutes += 1;
       const next = afterSnapshot.routes.find((r) => r.vehicleId === route.vehicleId);
       if (next !== undefined && next.version !== route.version) modifiedRoutes += 1;
@@ -278,6 +347,10 @@ export function runStrategy(
     totalOrders: instance.orders.length,
     cancelledOrders: cancelledIds().length,
     skippedStops: engine.getEvents().filter((e) => e.type === "order.skipped").length,
+    brokenVehicles: state.vehicles.filter((v) => v.phase === "broken_down").length,
+    unassignedOrders: engine.getOrderAssignments().filter((a) => a.state === "unassigned").length,
+    releasedOrders,
+    poolInsertions,
     delivered: state.deliveries.length,
     unreachable: [...held().keys()].filter((id) => !state.deliveries.some((d) => d.orderId === id)).length,
     blockedVehicles: state.vehicles.filter((v) => v.phase === "blocked").length,
@@ -303,6 +376,85 @@ export function runStrategy(
     committedPreserved,
     committedChecked,
   });
+}
+
+/**
+ * Stops a vehicle in the engine (M9) and returns how many orders became
+ * unassigned. A vehicle without a route, or home already, has nothing to stop;
+ * a completed one releases the orders cold still holds for it.
+ */
+function stopVehicle(engine: SimulationEngine, vehicleId: string, held: Map<string, string>): number {
+  const request = (): Parameters<SimulationEngine["breakDownVehicle"]>[0] | null => {
+    const snapshot = engine.getRouteProgressSnapshot();
+    const expectedRoute = snapshot.routes.find((r) => r.vehicleId === vehicleId);
+    const expectedVehicleState = snapshot.vehicleStates.find((v) => v.vehicleId === vehicleId);
+    return expectedRoute === undefined || expectedVehicleState === undefined
+      ? null
+      : { vehicleId, expectedSimTime: snapshot.simTime, expectedRoute, expectedVehicleState };
+  };
+
+  const first = request();
+  if (first === null) {
+    return 0;
+  }
+  const stopped = engine.breakDownVehicle(first);
+  if (stopped.ok) {
+    for (const orderId of stopped.releasedOrderIds) held.delete(orderId);
+    return stopped.releasedOrderIds.length;
+  }
+  let released = 0;
+  for (const orderId of [...held].filter(([, v]) => v === vehicleId).map(([o]) => o)) {
+    const next = request();
+    if (next !== null && engine.releaseOrder({ ...next, orderId }).ok) {
+      held.delete(orderId);
+      released += 1;
+    }
+  }
+  return released;
+}
+
+/**
+ * Cold's reassignment step (M9): every unassigned order, in ascending ID, goes
+ * where the insertion planner puts it (mode C, else mode B). Returns how many
+ * were placed. Without unassigned orders it does nothing.
+ */
+function insertUnassigned(engine: SimulationEngine, graph: RoadGraph, instance: BenchmarkInstance): number {
+  let placed = 0;
+  for (const { orderId, state } of engine.getOrderAssignments()) {
+    if (state !== "unassigned") {
+      continue;
+    }
+    const input = {
+      snapshot: engine.getRouteProgressSnapshot(),
+      graph,
+      orders: instance.orders,
+      vehicles: instance.vehicles,
+      assignments: engine.getOrderAssignments(),
+      orderId,
+    };
+    const c = planInsertion(input);
+    const b = c.ok && c.plan.kind === "no_feasible_position" ? planInsertionModeB(input) : null;
+    const plan =
+      c.ok && c.plan.kind === "inserted"
+        ? c.plan
+        : b !== null && b.ok && b.plan.kind === "replanned"
+          ? b.plan
+          : null;
+    if (plan === null) {
+      continue;
+    }
+    const committed = engine.replaceCommittedPlan({
+      vehicleId: plan.vehicleId,
+      expectedSimTime: plan.expectedSimTime,
+      expectedRoute: plan.expectedRoute,
+      expectedVehicleState: plan.expectedVehicleState,
+      newRoute: plan.route,
+    });
+    if (committed.ok) {
+      placed += 1;
+    }
+  }
+  return placed;
 }
 
 /** Cold reference: every vehicle re-planned from scratch, in vehicleId order. */
@@ -337,6 +489,7 @@ function coldReplan(
       expectedRoute: plan.expectedRoute,
       expectedVehicleState: plan.expectedVehicleState,
       newRoute: plan.route,
+      cancelledOrderIds: plan.removed,
     });
     if (committed.ok) {
       for (const orderId of plan.reinserted) held.delete(orderId);
@@ -357,7 +510,14 @@ function skipCancelledAhead(engine: SimulationEngine, cancelled: ReadonlySet<str
     let request: Parameters<SimulationEngine["cancelStopService"]>[0] | null = null;
     snapshot.routes.forEach((route, index) => {
       const state = snapshot.vehicleStates[index];
-      if (request !== null || state === undefined || state.phase === "completed") return;
+      if (
+        request !== null ||
+        state === undefined ||
+        state.phase === "completed" ||
+        state.phase === "broken_down"
+      ) {
+        return;
+      }
       const from = state.phase === "servicing" ? state.legIndex + 1 : state.legIndex;
       for (const leg of route.legs.slice(from)) {
         const orderId = leg.arrivalOrderId;
@@ -420,12 +580,16 @@ function remainingSequences(engine: SimulationEngine): Map<string, string[]> {
   const snapshot = engine.getRouteProgressSnapshot();
   const result = new Map<string, string[]>();
   snapshot.routes.forEach((r, index) => {
-    const served = new Set(snapshot.vehicleStates[index]?.servedOrderIds ?? []);
+    const state = snapshot.vehicleStates[index];
+    const served = new Set(state?.servedOrderIds ?? []);
     result.set(
       r.vehicleId,
-      r.legs.flatMap((leg) =>
-        leg.arrivalOrderId === null || served.has(leg.arrivalOrderId) ? [] : [leg.arrivalOrderId],
-      ),
+      // A broken-down vehicle serves nothing more (M9).
+      state?.phase === "broken_down"
+        ? []
+        : r.legs.flatMap((leg) =>
+            leg.arrivalOrderId === null || served.has(leg.arrivalOrderId) ? [] : [leg.arrivalOrderId],
+          ),
     );
   });
   return result;
@@ -463,7 +627,8 @@ function lcsLength(a: readonly string[], b: readonly string[]): number {
 
 /**
  * Closures and retimes affect a route when M2 reports one. A cancellation
- * affects a route when its order is a stop the vehicle has not passed yet.
+ * affects a route when its order is a stop the vehicle has not passed yet. A
+ * breakdown affects a route when the vehicle leaves an undelivered stop.
  */
 function isAffecting(event: OperationalEvent, snapshot: ReturnType<SimulationEngine["getRouteProgressSnapshot"]>): boolean {
   const input = { routes: snapshot.routes, vehicleStates: snapshot.vehicleStates };
@@ -473,6 +638,12 @@ function isAffecting(event: OperationalEvent, snapshot: ReturnType<SimulationEng
       result.ok &&
       result.kind === "order_cancelled" &&
       (result.assignment?.stop === "committed" || result.assignment?.stop === "modifiable")
+    );
+  }
+  if (event.type === "vehicle_broken_down") {
+    const result = identifyAffectedEntities(event, input);
+    return (
+      result.ok && result.kind === "vehicle_broken_down" && (result.route?.remainingStops.length ?? 0) > 0
     );
   }
   if (event.type !== "road_closed" && event.type !== "travel_time_changed") {

@@ -87,6 +87,7 @@ const PHASE_LABELS: Readonly<Record<string, string>> = {
   servicing: "Servicing",
   blocked: "Blocked",
   completed: "Completed",
+  broken_down: "Broken down",
 };
 
 const STATUS_LABELS: Readonly<Record<string, string>> = {
@@ -204,7 +205,11 @@ function buildChain(
 
     if (isDone) {
       stopState = "done";
-    } else if (!currentAssigned && vehicle.phase !== "idle_at_depot") {
+    } else if (
+      !currentAssigned &&
+      vehicle.phase !== "idle_at_depot" &&
+      vehicle.phase !== "broken_down"
+    ) {
       stopState = "current";
       currentAssigned = true;
     }
@@ -222,7 +227,7 @@ function buildChain(
     state:
       vehicle.phase === "completed"
         ? "done"
-        : currentAssigned
+        : currentAssigned || vehicle.phase === "broken_down"
           ? "pending"
           : "current",
   });

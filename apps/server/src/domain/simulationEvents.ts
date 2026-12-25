@@ -2,9 +2,9 @@
  * Event taxonomy for the Phase 2 simulator.
  *
  * The seven Phase 2 events, plus `vehicle.blocked` / `vehicle.unblocked`
- * (Phase 3, M4), emitted only with closedEdgePolicy "block", and
+ * (Phase 3, M4), emitted only with closedEdgePolicy "block",
  * `order.skipped` (Phase 3, M7.1), emitted when a vehicle reaches a stop whose
- * service was cancelled.
+ * service was cancelled, and `vehicle.broken_down` (Phase 3, M9).
  *
  * Every event carries a monotonic `seq` assigned by the log, so the log is a
  * total order and never needs re-sorting.
@@ -19,6 +19,7 @@ export type SimulationEventType =
   | "vehicle.route_completed"
   | "vehicle.blocked"
   | "vehicle.unblocked"
+  | "vehicle.broken_down"
   | "simulation.completed";
 
 interface SimulationEventBase<TType extends SimulationEventType> {
@@ -112,6 +113,21 @@ export interface VehicleUnblockedEvent
   readonly nodeId: string;
 }
 
+/**
+ * The vehicle broke down and stays where it is (M9): on `edgeId`, or at
+ * `nodeId`; exactly one of the two is set. `legIndex` is the leg it was on.
+ */
+export interface VehicleStoppedEvent
+  extends SimulationEventBase<"vehicle.broken_down"> {
+  readonly vehicleId: string;
+  readonly routeId: string;
+  readonly legIndex: number;
+  readonly edgeId: string | null;
+  readonly nodeId: string | null;
+  /** Orders that became unassigned in the same operation, sorted. */
+  readonly releasedOrderIds: readonly string[];
+}
+
 export interface SimulationCompletedEvent
   extends SimulationEventBase<"simulation.completed"> {
   readonly servedOrderCount: number;
@@ -128,6 +144,7 @@ export type SimulationEvent =
   | VehicleRouteCompletedEvent
   | VehicleBlockedEvent
   | VehicleUnblockedEvent
+  | VehicleStoppedEvent
   | SimulationCompletedEvent;
 
 type WithoutSeq<TEvent> = TEvent extends SimulationEvent

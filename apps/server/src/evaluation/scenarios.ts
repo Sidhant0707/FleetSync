@@ -7,9 +7,9 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  * plan's undisturbed run, so they hit edges the plan really uses in the
  * future, and are then applied identically to every strategy.
  *
- * Implemented scenario classes (breakdown and new-order scenarios, S3/S4,
- * need features that are deferred and are not evaluated; S6 is new in M7.5
- * and has no Notion ID of its own):
+ * Implemented scenario classes (new-order scenarios, S4, need a feature that is
+ * deferred and are not evaluated; S6 is new in M7.5 and has no Notion ID of
+ * its own):
  *   S1_none            no disruption: quality baseline
  *   S2_closure         one future route edge closes at 25% of the makespan
  *   S2_multi_closure   three future route edges close at 20%, 35%, 50%
@@ -23,6 +23,11 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  *                      no service time no order is in service at an instant.
  *                      Fewer eligible orders than required is an error: the
  *                      disruption size never varies silently.
+ *   S3_breakdown       one vehicle breaks down for good at 25% (M9), chosen at
+ *                      random from the vehicles that, in the undisturbed run,
+ *                      still serve at least one order strictly after that
+ *                      instant, so it always leaves orders behind. No such
+ *                      vehicle is an error.
  */
 
 export const SCENARIOS = [
@@ -33,6 +38,7 @@ export const SCENARIOS = [
   "S2_closure_reopen",
   "S2_retime",
   "S6_cancellation",
+  "S3_breakdown",
 ] as const;
 
 export type ScenarioId = (typeof SCENARIOS)[number];
@@ -44,6 +50,8 @@ export interface Baseline {
   readonly entries: readonly { readonly simTime: number; readonly edgeId: string; readonly toNodeId: string }[];
   /** When the undisturbed run served each order. */
   readonly servedAt: ReadonlyMap<string, number>;
+  /** Which vehicle served each order in the undisturbed run. */
+  readonly servedBy: ReadonlyMap<string, string>;
 }
 
 export function runBaseline(instance: BenchmarkInstance): Baseline {
@@ -66,7 +74,8 @@ export function runBaseline(instance: BenchmarkInstance): Baseline {
       : [],
   );
   const servedAt = new Map(state.deliveries.map((d) => [d.orderId, d.deliveredAtSimTime] as const));
-  return { makespan: state.completedAtSimTime, entries, servedAt };
+  const servedBy = new Map(state.deliveries.map((d) => [d.orderId, d.vehicleId] as const));
+  return { makespan: state.completedAtSimTime, entries, servedAt, servedBy };
 }
 
 export function buildScenario(
@@ -151,6 +160,26 @@ export function buildScenario(
         }
       }
       return events;
+    }
+
+    case "S3_breakdown": {
+      const time = at(0.25);
+      const eligible = [
+        ...new Set(
+          [...baseline.servedAt]
+            .filter(([, servedAt]) => servedAt > time)
+            .map(([orderId]) => baseline.servedBy.get(orderId) ?? ""),
+        ),
+      ]
+        .filter((vehicleId) => vehicleId !== "")
+        .sort();
+      const vehicleId = eligible[Math.floor(random() * eligible.length)];
+      if (vehicleId === undefined) {
+        throw new Error(
+          `S3_breakdown needs a vehicle with an order served after t=${String(time)}, but tier ${instance.tier} seed ${String(instance.seed)} has none`,
+        );
+      }
+      return [{ id: id(), type: "vehicle_broken_down", effectiveTime: time, vehicleId }];
     }
 
     case "S2_isolation": {
