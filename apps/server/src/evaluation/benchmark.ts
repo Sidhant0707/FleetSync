@@ -26,6 +26,9 @@ import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
  *                        unserved = unreachable + unassigned, releases, pool
  *                        insertions, CAR, travel difference, seeds with
  *                        more / fewer / equal deliveries
+ *   breakdown (M9, S3)   orders the broken vehicle left (released), how many of
+ *                        them another vehicle took, and how many stayed
+ *                        unassigned, for static-only, cold and fleetsync
  * BenchmarkCost (secondary, Notion policy weights; lateness is N/A because
  * time windows are not implemented): travel + 30 x (vehicles used - 1)
  * + 5 x stop churn.
@@ -88,8 +91,10 @@ export const CSV_COLUMNS = [
   "modifiedRoutes", "activeRoutes", "invertedPairs", "comparablePairs",
   "reassignedOrders", "comparableOrders", "committedPreserved", "committedChecked",
   "cancelledOrders", "skippedStops",
-  // M8.5 (appended; 0 for every arm but fleetsync_reassign)
+  // M8.5 (appended; without a breakdown, 0 for every arm but fleetsync_reassign)
   "unassignedOrders", "releasedOrders", "poolInsertions",
+  // M9 (appended; 0 without a breakdown)
+  "brokenVehicles",
 ] as const;
 
 export function toCsv(rows: readonly BenchmarkRow[]): string {
@@ -219,6 +224,16 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
           String(cell.filter((r) => r.strategy === strategy).reduce((a, r) => a + r.skippedStops, 0));
         derived.push(
           `cancelled orders (all strategies) = ${String(cancelled)}; travel saved vs static-only: cold ${saved("cold")}, fleetsync ${saved("fleetsync")}; stops driven to but skipped: static-only ${skipped("static_only")}, cold ${skipped("cold")}, fleetsync ${skipped("fleetsync")}`,
+        );
+      }
+      const broken = so.reduce((a, r) => a + r.brokenVehicles, 0);
+      if (broken > 0) {
+        const total = (strategy: StrategyId, f: (r: BenchmarkRow) => number): string =>
+          String(cell.filter((r) => r.strategy === strategy).reduce((a, r) => a + f(r), 0));
+        const line = (strategy: StrategyId): string =>
+          `${strategy} ${total(strategy, (r) => r.releasedOrders)}/${total(strategy, (r) => r.poolInsertions)}/${total(strategy, (r) => r.unassignedOrders)}`;
+        derived.push(
+          `broken-down vehicles = ${String(broken)}; orders released/reassigned/left unassigned: ${(["static_only", "cold", "fleetsync"] as const).map(line).join(", ")}`,
         );
       }
       out.push("", `Derived: ${derived.join("; ")}.`, "");

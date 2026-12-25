@@ -18,8 +18,8 @@ import type { Order, RoadEdge, Vehicle } from "./types.js";
  * returns a plan for `SimulationEngine.replaceCommittedPlan`; it never
  * touches the engine.
  *
- * Candidates: every vehicle that has not completed its route (ascending
- * vehicle ID) and every leg L of its modifiable part (ascending), i.e. from
+ * Candidates: every vehicle still in service, i.e. that has neither completed
+ * its route nor broken down (ascending vehicle ID) and every leg L of its modifiable part (ascending), i.e. from
  * the M2 boundary leg to the depot return. Inserting the order o into L
  * replaces L's not-yet-committed part by two shortest paths, s -> o and
  * o -> L's end, where s is L's start node, or, for the boundary leg with a
@@ -138,8 +138,8 @@ export function planInsertion(input: InsertionInput): InsertionResult {
     if (vehicle === undefined || route === undefined || state === undefined) {
       continue; // a vehicle without a committed route cannot take an order
     }
-    if (state.phase === "completed") {
-      continue; // never re-dispatched (design Q3)
+    if (state.phase === "completed" || state.phase === "broken_down") {
+      continue; // never re-dispatched (design Q3); broken down (M9)
     }
     if ((assignedDemand.get(vehicleId) ?? 0) + order.demand > vehicle.capacity) {
       continue;
@@ -424,7 +424,13 @@ export function planInsertionModeB(input: ModeBInput): ModeBResult {
     const vehicle = input.vehicles.find((v) => v.id === vehicleId);
     const route = snapshot.routes.find((r) => r.vehicleId === vehicleId);
     const state = snapshot.vehicleStates.find((s) => s.vehicleId === vehicleId);
-    if (vehicle === undefined || route === undefined || state === undefined || state.phase === "completed") {
+    if (
+      vehicle === undefined ||
+      route === undefined ||
+      state === undefined ||
+      state.phase === "completed" ||
+      state.phase === "broken_down"
+    ) {
       continue;
     }
     if ((assignedDemand.get(vehicleId) ?? 0) + order.demand > vehicle.capacity) {

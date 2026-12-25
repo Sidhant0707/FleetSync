@@ -38,8 +38,7 @@ import type { Order, Vehicle } from "./types.js";
  *      only move an order towards `delivered`, so the gate can pass an event
  *      that step 4 then rejects (for example cancelling an order the vehicle
  *      serves before the event time); that rejection is reported like any
- *      other and changes nothing but simulation time. `vehicle_broken_down`,
- *      which Milestone 2 does not support yet, is returned as `deferred` here.
+ *      other and changes nothing but simulation time.
  *   1. Advance the engine to the event's effective time (`advanceTo`).
  *   2. Every transition due at that instant is settled. The engine settles
  *      after each step it takes, so this needs no extra call; the state is at
@@ -49,7 +48,9 @@ import type { Order, Vehicle } from "./types.js";
  *      and simulation time read together.
  *   4. Validate again, now at the settled instant, and apply. A no-op event is
  *      skipped (the graph is untouched). Otherwise the existing RoadGraph
- *      mutation runs, or for `order_created` the order is registered.
+ *      mutation runs, or the registry is updated: `order_created` adds the
+ *      order, `order_cancelled` and `vehicle_broken_down` mark the order or
+ *      vehicle.
  *   5. `identifyAffectedEntities` runs on the snapshot from step 3. Routes are
  *      never re-expanded, so a path changed by the graph mutation of step 4
  *      cannot leak into the answer.
@@ -95,8 +96,12 @@ import type { Order, Vehicle } from "./types.js";
  * is still on its vehicle's route afterwards. Removing it, or skipping its
  * service, is the orchestrator's job (M7.4). Cancelling an order whose stop
  * the vehicle is servicing at the instant is rejected as ORDER_IN_SERVICE
- * (checked at the gate and again at step 4 against the snapshot). Rejected,
- * deferred and time-not-reached events do not consume their event ID.
+ * (checked at the gate and again at step 4 against the snapshot).
+ * `vehicle_broken_down` (M9) marks the vehicle `broken_down` in the registry
+ * only, in the same way: stopping it in the engine and redistributing its
+ * orders is the orchestrator's job. A second breakdown of the same vehicle is
+ * therefore a no-op. Rejected and time-not-reached events do not consume their
+ * event ID.
  *
  * Order status (M7.0)
  * -------------------
@@ -119,8 +124,6 @@ export interface OperationalEventProcessorOptions {
   readonly vehicles: readonly Vehicle[];
 }
 
-export type DeferredOperationalEventType = "vehicle_broken_down";
-
 export type TimeNotReachedReason =
   | "SIMULATION_COMPLETED_BEFORE_EVENT"
   | "ENGINE_DID_NOT_REACH_EVENT_TIME";
@@ -138,13 +141,6 @@ interface ProcessingResultBase {
 export interface RejectedResult extends ProcessingResultBase {
   readonly status: "rejected";
   readonly reason: OperationalEventRejectionReason;
-  readonly detail: string;
-}
-
-/** Valid, but its type is not supported by affected-entity identification yet. */
-export interface DeferredResult extends ProcessingResultBase {
-  readonly status: "deferred";
-  readonly eventType: DeferredOperationalEventType;
   readonly detail: string;
 }
 
@@ -176,7 +172,6 @@ export interface AppliedResult extends ProcessingResultBase {
 
 export type OperationalEventProcessingResult =
   | RejectedResult
-  | DeferredResult
   | TimeNotReachedResult
   | NoOpResult
   | AppliedResult;
@@ -222,6 +217,15 @@ export class OperationalEventProcessor {
     return this.#ordersAt(this.#engine.getRouteProgressSnapshot());
   }
 
+  /**
+   * Vehicles known to the processor, in registration order. A vehicle with an
+   * applied breakdown reads `broken_down` (M9); every other status is the one
+   * supplied at construction.
+   */
+  getVehicles(): readonly Vehicle[] {
+    return Object.freeze([...this.#vehicles.values()]);
+  }
+
   process(event: OperationalEvent): OperationalEventProcessingResult {
     const before = this.#engine.getRouteProgressSnapshot();
 
@@ -235,16 +239,6 @@ export class OperationalEventProcessor {
     const gate = this.#validate(event, before);
     if (!gate.ok) {
       return rejected(event.id, gate, []);
-    }
-
-    if (event.type === "vehicle_broken_down") {
-      return Object.freeze({
-        status: "deferred",
-        eventId: event.id,
-        eventType: event.type,
-        detail: `Event ${event.id} of type ${event.type} is not supported by affected-entity identification yet`,
-        simulationEvents: NO_SIMULATION_EVENTS,
-      });
     }
 
     // Steps 1 and 2: advance; the engine settles every due transition.
@@ -316,6 +310,16 @@ export class OperationalEventProcessor {
         }
         break;
       }
+      case "vehicle_broken_down": {
+        const vehicle = this.#vehicles.get(event.vehicleId);
+        if (vehicle !== undefined) {
+          this.#vehicles.set(
+            event.vehicleId,
+            Object.freeze({ ...vehicle, status: "broken_down" }),
+          );
+        }
+        break;
+      }
     }
 
     // Step 5: identify on the captured committed routes, never re-expanded.
@@ -375,8 +379,6 @@ export class OperationalEventProcessor {
     });
   }
 }
-
-const NO_SIMULATION_EVENTS: readonly SimulationEvent[] = Object.freeze([]);
 
 /**
  * True when a vehicle is servicing the order right now. While servicing, the

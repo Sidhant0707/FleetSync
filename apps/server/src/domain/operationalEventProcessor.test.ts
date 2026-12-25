@@ -634,24 +634,45 @@ describe("OperationalEventProcessor skips no-op events", () => {
 });
 
 // ---------------------------------------------------------------------------
-// deferred events, preconditions and time limits
+// breakdown, preconditions and time limits
 // ---------------------------------------------------------------------------
 
 describe("OperationalEventProcessor boundaries", () => {
-  it("defers vehicle_broken_down, which identification does not support, changing nothing", () => {
-    const { processor, engine } = harness();
+  it("applies vehicle_broken_down to the registry only (M9); a second one is a no-op", () => {
+    const { processor, engine, vehicles } = harness();
+    const broken = (id: string, vehicleId: string): OperationalEvent => ({
+      type: "vehicle_broken_down",
+      id,
+      effectiveTime: 4,
+      vehicleId,
+    });
 
-    expect(
-      processor.process({
-        type: "vehicle_broken_down",
-        id: "e2",
-        effectiveTime: 4,
-        vehicleId: "v1",
-      }),
-    ).toMatchObject({ status: "deferred", eventType: "vehicle_broken_down" });
+    expect(processor.process(broken("e1", "NOPE"))).toMatchObject({
+      status: "rejected",
+      reason: "UNKNOWN_VEHICLE",
+    });
     expect(engine.getState().simTime).toBe(0);
 
-    // Validation still applies first.
+    const result = processor.process(broken("e2", "v1"));
+    expect(result).toMatchObject({
+      status: "applied",
+      identification: { ok: true, kind: "vehicle_broken_down", vehicleId: "v1", affectedRoutes: [] },
+    });
+    expect(engine.getState().simTime).toBe(4);
+    // Like a cancellation, the event does not touch the engine or the input.
+    expect(engine.getState().vehicles[0]?.phase).toBe("traveling");
+    expect(processor.getVehicles().map((v) => v.status)).toEqual(["broken_down"]);
+    expect(vehicles.map((v) => v.status)).not.toContain("broken_down");
+
+    expect(processor.process(broken("e2b", "v1"))).toMatchObject({ status: "no_op" });
+    expect(processor.process(broken("e2", "v1"))).toMatchObject({
+      status: "rejected",
+      reason: "DUPLICATE_EVENT_ID",
+    });
+  });
+
+  it("validates at the gate, before anything is advanced", () => {
+    const { processor } = harness();
     expect(
       processor.process({
         type: "order_cancelled",

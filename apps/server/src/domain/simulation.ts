@@ -46,7 +46,13 @@ export type VehiclePhase =
    * been entered, so it is not committed.
    */
   | "blocked"
-  | "completed";
+  | "completed"
+  /**
+   * Broken down (M9): terminal. The vehicle stays where it stopped, on an
+   * edge (`currentEdgeId`, with the elapsed time and locked duration it had)
+   * or at a node, and never moves, serves or takes an order again.
+   */
+  | "broken_down";
 
 export interface VehicleSimulationState {
   readonly vehicleId: string;
@@ -174,6 +180,8 @@ export type RouteReplacementFailureReason =
   | "STALE_ROUTE"
   | "PROGRESS_MISMATCH"
   | "VEHICLE_COMPLETED"
+  /** M9: the vehicle has broken down; its route can no longer change. */
+  | "VEHICLE_BROKEN_DOWN"
   | "INVALID_ROUTE"
   /** M8: the plan names an order the engine does not know. */
   | "UNKNOWN_ORDER"
@@ -216,6 +224,7 @@ export type StopServiceCancellationFailureReason =
   | "STALE_ROUTE"
   | "PROGRESS_MISMATCH"
   | "VEHICLE_COMPLETED"
+  | "VEHICLE_BROKEN_DOWN"
   | "ORDER_NOT_ON_ROUTE"
   | "ORDER_ALREADY_PASSED"
   | "ORDER_IN_SERVICE";
@@ -259,6 +268,7 @@ export type OrderAssignmentFailureReason =
   | "STALE_SIM_TIME"
   | "STALE_ROUTE"
   | "PROGRESS_MISMATCH"
+  | "VEHICLE_BROKEN_DOWN"
   | "INVALID_ORDER_ID"
   | "UNKNOWN_ORDER"
   | "ORDER_ALREADY_REGISTERED"
@@ -272,6 +282,38 @@ export type OrderAssignmentResult =
   | {
       readonly ok: false;
       readonly reason: OrderAssignmentFailureReason;
+      readonly detail: string;
+    };
+
+/** A request to take one vehicle out of service where it is (M9). */
+export interface VehicleBreakdownRequest {
+  readonly vehicleId: string;
+  readonly expectedSimTime: number;
+  /** The engine's own route object from the snapshot (compared by identity). */
+  readonly expectedRoute: ExpandedRoute;
+  readonly expectedVehicleState: VehicleSimulationState;
+}
+
+export type VehicleBreakdownFailureReason =
+  | "NOT_RUNNING"
+  | "UNKNOWN_VEHICLE"
+  | "STALE_SIM_TIME"
+  | "STALE_ROUTE"
+  | "PROGRESS_MISMATCH"
+  | "VEHICLE_COMPLETED"
+  | "VEHICLE_BROKEN_DOWN";
+
+export type VehicleBreakdownResult =
+  | {
+      readonly ok: true;
+      /** Every order that became unassigned, sorted by orderId. */
+      readonly releasedOrderIds: readonly string[];
+      /** `vehicle.broken_down`, then `simulation.completed` if it was the last. */
+      readonly events: readonly SimulationEvent[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: VehicleBreakdownFailureReason;
       readonly detail: string;
     };
 
@@ -578,7 +620,8 @@ export class SimulationEngine {
    * replacement, i.e. held as UNREACHABLE). It becomes unassigned. A stop
    * still on the route, committed or not, can never be released; it must be
    * removed by a plan first. The staleness guards of plan replacement apply,
-   * except that a completed vehicle may release what it still holds.
+   * except that a completed vehicle may release what it still holds. A
+   * broken-down vehicle holds nothing: breakDownVehicle released it all.
    */
   releaseOrder(request: OrderReleaseRequest): OrderAssignmentResult {
     if (this.#status !== "running") {
@@ -739,10 +782,85 @@ export class SimulationEngine {
   }
 
   /**
+   * Takes one vehicle out of service where it is, permanently (Phase 3, M9).
+   *
+   * The vehicle stops at this instant: on the edge it is traversing (elapsed
+   * time and locked duration stay as they are, the rest is never driven) or
+   * at the node it is servicing or waiting at. Its phase becomes the terminal
+   * `broken_down`. Completed edges, legs, served and skipped orders are
+   * untouched, and so is its route object, which stays as the record of what
+   * was planned; its legs ahead no longer count as anybody's plan.
+   *
+   * In the same operation every order still assigned to the vehicle and not
+   * served by it becomes unassigned: stops ahead, the stop at the end of the
+   * edge in progress, the stop being serviced (a service in progress is lost:
+   * an order is delivered only when its service completes), and orders held
+   * as UNREACHABLE. A commitment protects a stop from re-planning while its
+   * vehicle can still honour it; a broken vehicle cannot. Only the assignment
+   * moves: how goods get from one vehicle to another is not simulated.
+   * Pending skips are dropped (those orders are already cancelled).
+   *
+   * The staleness guards of plan replacement apply. A vehicle that completed
+   * its route, or already broke down, is refused. Nothing changes on failure.
+   * If no other vehicle is still active, the simulation completes here.
+   */
+  breakDownVehicle(request: VehicleBreakdownRequest): VehicleBreakdownResult {
+    if (this.#status !== "running") {
+      return breakdownFailure(
+        "NOT_RUNNING",
+        `Vehicles can only break down while the simulation is running (status: ${this.#status})`,
+      );
+    }
+
+    const guarded = this.#guard(request);
+    if (!guarded.ok) {
+      return breakdownFailure(guarded.reason, guarded.detail);
+    }
+    const { runtime } = guarded;
+
+    const served = new Set(runtime.servedOrderIds);
+    const released = [...this.#assignments.entries()]
+      .filter(
+        ([orderId, entry]) =>
+          entry.state === "assigned" &&
+          entry.vehicleId === runtime.vehicleId &&
+          !served.has(orderId),
+      )
+      .map(([orderId]) => orderId)
+      .sort(compareIds);
+
+    // Everything is validated: commit the vehicle and its orders together.
+    for (const orderId of released) {
+      this.#assignments.set(orderId, { state: "unassigned", vehicleId: null });
+    }
+    runtime.phase = "broken_down";
+    runtime.pendingSkipOrderIds = [];
+
+    const from = this.#log.size;
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "vehicle.broken_down",
+      vehicleId: runtime.vehicleId,
+      routeId: runtime.expanded.routeId,
+      legIndex: runtime.legIndex,
+      edgeId: runtime.currentEdgeId,
+      nodeId: runtime.currentNodeId,
+      releasedOrderIds: Object.freeze([...released]),
+    });
+    this.#settle();
+
+    return Object.freeze({
+      ok: true,
+      releasedOrderIds: Object.freeze(released),
+      events: this.#log.since(from),
+    });
+  }
+
+  /**
    * Staleness guards shared by every plan-changing request: the vehicle
    * exists, the engine is at the planned simTime, still holds the planned
    * route object, and the vehicle state equals the planned one field by field.
-   * A completed vehicle can no longer be changed.
+   * A completed or broken-down vehicle can no longer be changed.
    */
   /**
    * Cancels the service of one order on a vehicle's route (Phase 3, M7.1,
@@ -886,6 +1004,14 @@ export class SimulationEngine {
         ok: false,
         reason: "VEHICLE_COMPLETED",
         detail: `Vehicle ${runtime.vehicleId} has completed its route`,
+      };
+    }
+
+    if (runtime.phase === "broken_down") {
+      return {
+        ok: false,
+        reason: "VEHICLE_BROKEN_DOWN",
+        detail: `Vehicle ${runtime.vehicleId} has broken down`,
       };
     }
 
@@ -1358,7 +1484,9 @@ export class SimulationEngine {
 
     if (
       this.#status === "running" &&
-      this.#runtimes.every((runtime) => runtime.phase === "completed")
+      this.#runtimes.every(
+        (runtime) => runtime.phase === "completed" || runtime.phase === "broken_down",
+      )
     ) {
       this.#status = "completed";
       this.#completedAtSimTime = this.#clock.simTime;
@@ -1728,7 +1856,8 @@ export class SimulationEngine {
         duration === null || duration === 0 ? 0 : runtime.edgeElapsed / duration,
       legIndex: runtime.legIndex,
       edgeIndexInLeg: runtime.edgeIndexInLeg,
-      nextStopSequenceNo: currentLeg?.arrivalSequenceNo ?? null,
+      nextStopSequenceNo:
+        runtime.phase === "broken_down" ? null : (currentLeg?.arrivalSequenceNo ?? null),
       completedEdgeIds: Object.freeze([...runtime.completedEdgeIds]),
       completedLegIndexes: Object.freeze([...runtime.completedLegIndexes]),
       servedOrderIds: Object.freeze([...runtime.servedOrderIds]),
@@ -1742,6 +1871,13 @@ export class SimulationEngine {
   }
 }
 
+function breakdownFailure(
+  reason: VehicleBreakdownFailureReason,
+  detail: string,
+): VehicleBreakdownResult {
+  return Object.freeze({ ok: false, reason, detail });
+}
+
 function assignmentFailure(
   reason: OrderAssignmentFailureReason,
   detail: string,
@@ -1752,10 +1888,10 @@ function assignmentFailure(
 /**
  * Arrival orders of the legs a vehicle has not passed: from its current leg
  * on (while servicing, the order being serviced is included). None once the
- * vehicle has completed its route.
+ * vehicle has completed its route or broken down.
  */
 function aheadOrderIds(runtime: VehicleRuntime): ReadonlySet<string> {
-  if (runtime.phase === "completed") {
+  if (runtime.phase === "completed" || runtime.phase === "broken_down") {
     return new Set();
   }
   return new Set(

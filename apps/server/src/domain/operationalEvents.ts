@@ -50,8 +50,10 @@ import type { Order, RoadEdge, SoftTimeWindow, Vehicle } from "./types.js";
  *     and a valid event must never fail on application.
  *   - Cancelling an order in any state other than delivered is valid; what
  *     cancelling an assigned order means for a route is a repair concern.
- *   - vehicle_broken_down is valid for any known vehicle; where the vehicle
- *     is left is a later milestone.
+ *   - vehicle_broken_down is valid for any known vehicle, also one without a
+ *     route or one that already completed it. The breakdown is permanent:
+ *     there is no repair event. What happens to its orders is the
+ *     orchestrator's concern (M9).
  *
  * Purity
  * ------

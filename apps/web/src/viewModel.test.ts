@@ -324,6 +324,44 @@ describe("buildDashboardView", () => {
     ).toBeCloseTo(16.67, 1);
   });
 
+  it("shows a broken-down vehicle where it stopped, heading nowhere (M9)", () => {
+    const view = buildDashboardView(
+      scenario(),
+      state({
+        status: "running",
+        simTime: 5,
+        vehicles: [
+          vehicle({
+            phase: "broken_down",
+            currentNodeId: null,
+            currentEdgeId: "A-B",
+            edgeElapsed: 1,
+            edgeDuration: 2,
+            edgeProgress: 0.5,
+            legIndex: 1,
+            nextStopSequenceNo: null,
+            completedEdgeIds: ["D-A"],
+            servedOrderIds: ["o1"],
+            totalTravelTime: 5,
+          }),
+        ],
+      }),
+      [],
+    );
+
+    const vehicleView = view.vehicles[0];
+    expect(vehicleView?.phaseLabel).toBe("Broken down");
+    expect(vehicleView?.locationLabel).toBe("On edge A-B");
+    expect(
+      vehicleView?.chain.map((stop) => [stop.label, stop.state]),
+    ).toEqual([
+      ["Depot", "done"],
+      ["o1", "done"],
+      ["o2", "pending"],
+      ["Depot", "pending"],
+    ]);
+  });
+
   it("shows delivered orders using backend data", () => {
     const view = buildDashboardView(
       scenario(),

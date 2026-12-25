@@ -18,7 +18,8 @@ import type { Order, OrderStatus } from "./types.js";
  *   snapshot   the engine's committed routes and vehicle states. An order in
  *              some vehicle's `servedOrderIds` is `delivered`. An order that
  *              is the arrival order of a leg of a committed route and has not
- *              been served is `assigned`.
+ *              been served is `assigned`. The route of a broken-down vehicle
+ *              (M9) assigns nothing: whatever it had not served was released.
  *   held       the UNREACHABLE pool (orderId -> vehicleId): `unreachable`.
  *
  * Anything else is `pending`.
@@ -50,8 +51,16 @@ export function deriveOrderStatuses(
     }
   }
 
+  const brokenDown = new Set(
+    input.snapshot.vehicleStates
+      .filter((state) => state.phase === "broken_down")
+      .map((state) => state.vehicleId),
+  );
   const onRoute = new Set<string>();
   for (const route of input.snapshot.routes) {
+    if (brokenDown.has(route.vehicleId)) {
+      continue;
+    }
     for (const leg of route.legs) {
       if (leg.arrivalOrderId !== null) {
         onRoute.add(leg.arrivalOrderId);

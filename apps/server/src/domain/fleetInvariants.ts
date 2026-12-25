@@ -3,7 +3,7 @@ import {
   type RouteEdgePosition,
 } from "./affectedEntities.js";
 import type { RoadGraph } from "./RoadGraph.js";
-import type { ExpandedRoute, RouteLegKind } from "./routeExpansion.js";
+import type { ExpandedRoute, RouteLeg, RouteLegKind } from "./routeExpansion.js";
 import type {
   OrderAssignment,
   OrderDeliveryRecord,
@@ -64,6 +64,20 @@ import type { Order, Vehicle } from "./types.js";
  *                                      skip, skipped;
  *                     an order located somewhere but absent from the map is
  *                     a violation too.
+ *   VEHICLE_STATUS    (M9) a broken-down vehicle is out of service: no order
+ *                     is held for it and it has no pending skip. With
+ *                     `brokenDownVehicleIds` (the registry's breakdowns) also:
+ *                     every vehicle the engine stopped is in that set, and
+ *                     every routed vehicle in it is broken down in the engine
+ *                     or had already completed its route.
+ *
+ * Broken-down vehicles (M9): the legs such a vehicle never finished are the
+ * record of an abandoned plan. Their orders were released, so they are not a
+ * location of anything: UNIQUE_ASSIGNMENT, CAPACITY, ORDER_STATUS and
+ * ASSIGNMENT_CONSISTENCY ignore them. COMMITMENT and ROUTE_STRUCTURE still
+ * apply to the whole route. An order still assigned to a broken-down vehicle
+ * that it did not serve is therefore an ASSIGNMENT_CONSISTENCY violation.
+ *
  * UNIQUE_ASSIGNMENT also covers the unassigned pool (M8.1): an order on a
  * route, or held, and in the pool is a violation. An order in two
  * UNREACHABLE pools cannot be represented (`heldOrders` maps each order to
@@ -84,7 +98,8 @@ export type FleetInvariant =
   | "UNIQUE_ASSIGNMENT"
   | "CAPACITY"
   | "ORDER_STATUS"
-  | "ASSIGNMENT_CONSISTENCY";
+  | "ASSIGNMENT_CONSISTENCY"
+  | "VEHICLE_STATUS";
 
 export interface FleetInvariantViolation {
   readonly invariant: FleetInvariant;
@@ -114,6 +129,8 @@ export interface FleetInvariantInput {
   readonly assignments?: readonly OrderAssignment[];
   /** The orchestrator's unassigned pool (M8). */
   readonly unassignedOrders?: ReadonlySet<string>;
+  /** Vehicles with an applied breakdown, from the event registry (M9). */
+  readonly brokenDownVehicleIds?: ReadonlySet<string>;
 }
 
 export interface FleetInvariantReport {
@@ -202,7 +219,7 @@ export function checkFleetInvariants(
 
     // UNIQUE_ASSIGNMENT and CAPACITY
     let demand = 0;
-    for (const leg of route.legs) {
+    for (const leg of plannedLegs(route, state)) {
       if (leg.arrivalOrderId === null) {
         continue;
       }
@@ -261,6 +278,7 @@ export function checkFleetInvariants(
     }
   }
 
+  violations.push(...vehicleStatusViolations(routes, states, held, input.brokenDownVehicleIds));
   if (input.deliveries !== undefined) {
     violations.push(
       ...orderStatusViolations(routes, states, input.deliveries, cancelled, held),
@@ -301,6 +319,58 @@ export function checkFleetInvariants(
     violations: Object.freeze(violations.map((v) => Object.freeze(v))),
     hazards: Object.freeze(hazards.map((h) => Object.freeze(h))),
   });
+}
+
+/**
+ * The legs of a route that are somebody's plan or history: all of them, or
+ * for a broken-down vehicle (M9) only the ones whose stop it passed.
+ */
+function plannedLegs(
+  route: ExpandedRoute,
+  state: VehicleSimulationState | undefined,
+): readonly RouteLeg[] {
+  return state?.phase === "broken_down" ? route.legs.slice(0, state.legIndex) : route.legs;
+}
+
+/** True when the vehicle will not reach any further stop. */
+function isOutOfService(state: VehicleSimulationState): boolean {
+  return state.phase === "completed" || state.phase === "broken_down";
+}
+
+function vehicleStatusViolations(
+  routes: readonly ExpandedRoute[],
+  states: ReadonlyMap<string, VehicleSimulationState>,
+  held: ReadonlyMap<string, string>,
+  registry: ReadonlySet<string> | undefined,
+): FleetInvariantViolation[] {
+  const found: FleetInvariantViolation[] = [];
+  for (const { vehicleId } of routes) {
+    const state = states.get(vehicleId);
+    if (state === undefined) {
+      continue; // reported as COMMITMENT
+    }
+    const fail = (detail: string): void => {
+      found.push({ invariant: "VEHICLE_STATUS", vehicleId, detail });
+    };
+
+    if (state.phase === "broken_down") {
+      const kept = [...held].filter(([, holder]) => holder === vehicleId).map(([id]) => id);
+      if (kept.length > 0) {
+        fail(`Broken-down vehicle ${vehicleId} still holds [${kept.sort(compareIds).join(", ")}]`);
+      }
+      if (state.pendingSkipOrderIds.length > 0) {
+        fail(
+          `Broken-down vehicle ${vehicleId} still has pending skips [${state.pendingSkipOrderIds.join(", ")}]`,
+        );
+      }
+      if (registry !== undefined && !registry.has(vehicleId)) {
+        fail(`Vehicle ${vehicleId} is broken down in the engine but not in the registry`);
+      }
+    } else if (registry?.has(vehicleId) === true && state.phase !== "completed") {
+      fail(`Vehicle ${vehicleId} is broken down in the registry but ${state.phase} in the engine`);
+    }
+  }
+  return found;
 }
 
 /** Expected kind of leg `legIndex` in a route of `legCount` legs. */
@@ -428,7 +498,7 @@ function orderStatusViolations(
     }
 
     const ahead = new Set(
-      state.phase === "completed"
+      isOutOfService(state)
         ? []
         : route.legs
             .slice(state.phase === "servicing" ? state.legIndex + 1 : state.legIndex)
@@ -441,7 +511,7 @@ function orderStatusViolations(
       }
     }
 
-    for (const leg of route.legs) {
+    for (const leg of plannedLegs(route, state)) {
       const orderId = leg.arrivalOrderId;
       if (orderId === null || !cancelled.has(orderId)) {
         continue;
@@ -485,7 +555,7 @@ function assignmentViolations(
       continue; // reported as COMMITMENT
     }
     const pending = new Set(state.pendingSkipOrderIds);
-    if (state.phase !== "completed") {
+    if (!isOutOfService(state)) {
       for (const leg of route.legs.slice(state.legIndex)) {
         if (leg.arrivalOrderId !== null) {
           const kind = pending.has(leg.arrivalOrderId) ? "pending" : "route";

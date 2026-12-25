@@ -4,6 +4,7 @@ import type {
   RoadClosedEvent,
   RoadReopenedEvent,
   TravelTimeChangedEvent,
+  VehicleBrokenDownEvent,
 } from "./operationalEvents.js";
 import type { ExpandedRoute, RouteLeg } from "./routeExpansion.js";
 import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
@@ -39,6 +40,12 @@ import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
  *   servicing       none                  edges of legs after the current leg
  *   blocked         none                  the refused edge and every later edge
  *   completed       none                  none
+ *   broken_down     none                  none
+ *
+ * A broken-down vehicle (M9) stopped mid-route: its history is still checked
+ * exactly, against the position it stopped at, but nothing is in flight and
+ * nothing ahead will be driven, so nothing is modifiable or committed. Its
+ * legs ahead are no longer anybody's plan.
  *
  * While `servicing`, `legIndex` still names the leg just completed, so all of
  * its edges are complete. A zero-edge leg has no positions; the first
@@ -97,8 +104,14 @@ import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
  *                          first modifiable position, e.g. the vehicle is on
  *                          that leg's final edge) or `modifiable`. It never
  *                          reports affected routes; the repair decides.
- *   - vehicle_broken_down is deferred; passing one at runtime returns
- *     UNSUPPORTED_EVENT_TYPE.
+ *   - vehicle_broken_down (M9): validates the route input, then reports the
+ *                          vehicle's undelivered stops ahead, classified as
+ *                          for order_cancelled (`in_service`, `committed`,
+ *                          `modifiable`); null when it has no route. Stops
+ *                          pending a skip are cancelled and not listed. It
+ *                          reports no affected routes: no other route is
+ *                          invalidated, and the redistribution decides which
+ *                          routes change.
  * The commitment-resolving events (closure, retime and reopening) all validate
  * the route input, so a corrupt snapshot is reported rather than ignored.
  *
@@ -123,7 +136,8 @@ export type AffectednessEvent =
   | RoadReopenedEvent
   | TravelTimeChangedEvent
   | OrderCreatedEvent
-  | OrderCancelledEvent;
+  | OrderCancelledEvent
+  | VehicleBrokenDownEvent;
 
 /** Position of one edge in a route: leg, then edge within that leg. */
 export interface RouteEdgePosition {
@@ -251,12 +265,36 @@ export interface OrderCancelledAffectedResult {
   readonly affectedRoutes: readonly [];
 }
 
+/** One undelivered stop of a vehicle that breaks down (M9). */
+export interface BrokenVehicleStop {
+  readonly orderId: string;
+  readonly legIndex: number;
+  readonly stop: Exclude<CancelledStopPosition, "passed">;
+}
+
+export interface VehicleBrokenDownAffectedResult {
+  readonly ok: true;
+  readonly kind: "vehicle_broken_down";
+  readonly vehicleId: string;
+  /** Null when the vehicle has no committed route. */
+  readonly route: {
+    readonly routeId: string;
+    readonly routeVersion: number;
+    /** The phase at the instant of the breakdown. */
+    readonly phase: VehiclePhase;
+    /** Undelivered stops ahead, in route order. Empty when completed. */
+    readonly remainingStops: readonly BrokenVehicleStop[];
+  } | null;
+  readonly affectedRoutes: readonly [];
+}
+
 export type AffectedEntityResult =
   | RoadClosedAffectedResult
   | TravelTimeChangedAffectedResult
   | RoadReopenedAffectedResult
   | OrderCreatedAffectedResult
   | OrderCancelledAffectedResult
+  | VehicleBrokenDownAffectedResult
   | AffectedEntityFailure;
 
 // ---------------------------------------------------------------------------
@@ -308,6 +346,8 @@ export function resolveRouteCommitment(
       return resolveBlocked(route, state);
     case "completed":
       return resolveCompleted(route, state);
+    case "broken_down":
+      return resolveBrokenDown(route, state);
     default:
       return inconsistent(
         `Vehicle ${state.vehicleId} has unknown phase: ${String(state.phase)}`,
@@ -400,6 +440,21 @@ export function identifyAffectedEntities(
         kind: "order_cancelled",
         orderId: event.orderId,
         assignment: findCancelledStop(resolved.entries, event.orderId),
+        affectedRoutes: NO_ROUTES,
+      });
+    }
+
+    case "vehicle_broken_down": {
+      const resolved = resolveInput(input);
+      if (!resolved.ok) {
+        return resolved;
+      }
+
+      return Object.freeze({
+        ok: true,
+        kind: "vehicle_broken_down",
+        vehicleId: event.vehicleId,
+        route: findBrokenVehicleRoute(resolved.entries, event.vehicleId),
         affectedRoutes: NO_ROUTES,
       });
     }
@@ -608,6 +663,27 @@ function resolveCompleted(
   }
 
   return buildCommitment(route, state, null, null);
+}
+
+/**
+ * A broken-down vehicle keeps the exact position and history it had when it
+ * stopped (M9), so it is checked with the rules of the phase it was in. That
+ * phase follows from the state: on an edge it was traveling; at a node with
+ * the current leg already completed it was servicing; otherwise it was
+ * blocked in front of the next edge. Nothing remains in flight or modifiable.
+ */
+function resolveBrokenDown(
+  route: ExpandedRoute,
+  state: VehicleSimulationState,
+): RouteCommitmentResult {
+  const stopped =
+    state.currentEdgeId !== null
+      ? resolveTraveling(route, state)
+      : state.completedLegIndexes.length > state.legIndex
+        ? resolveServicing(route, state)
+        : resolveBlocked(route, state);
+
+  return stopped.ok ? buildCommitment(route, state, null, null) : stopped;
 }
 
 interface ExpectedHistory {
@@ -892,9 +968,44 @@ function resolveInput(input: RouteProgressInput): ResolvedInput {
   return { ok: true, entries };
 }
 
+/** The broken vehicle's route and its undelivered stops ahead (M9). */
+function findBrokenVehicleRoute(
+  entries: readonly ResolvedRoute[],
+  vehicleId: string,
+): VehicleBrokenDownAffectedResult["route"] {
+  const entry = entries.find(({ route }) => route.vehicleId === vehicleId);
+  if (entry === undefined) {
+    return null;
+  }
+
+  const { route, state, commitment } = entry;
+  const pendingSkips = new Set(state.pendingSkipOrderIds);
+  const remainingStops: BrokenVehicleStop[] = [];
+  if (state.phase !== "broken_down") {
+    for (const [legIndex, leg] of route.legs.entries()) {
+      if (leg.arrivalOrderId === null || pendingSkips.has(leg.arrivalOrderId)) {
+        continue;
+      }
+      const stop = cancelledStopPosition(legIndex, state, commitment);
+      if (stop !== "passed") {
+        remainingStops.push(Object.freeze({ orderId: leg.arrivalOrderId, legIndex, stop }));
+      }
+    }
+  }
+
+  return Object.freeze({
+    routeId: route.routeId,
+    routeVersion: route.version,
+    phase: state.phase,
+    remainingStops: Object.freeze(remainingStops),
+  });
+}
+
 /**
  * The first route (in (vehicleId, routeId) order) with a leg arriving at the
- * order, and that stop's position. A consistent fleet has at most one.
+ * order, and that stop's position. A consistent fleet has at most one. Legs a
+ * broken-down vehicle never finished do not count (M9): their orders were
+ * released and may be on another route, or on none.
  */
 function findCancelledStop(
   entries: readonly ResolvedRoute[],
@@ -902,7 +1013,7 @@ function findCancelledStop(
 ): CancelledOrderAssignment | null {
   for (const { route, state, commitment } of entries) {
     const legIndex = route.legs.findIndex((leg) => leg.arrivalOrderId === orderId);
-    if (legIndex < 0) {
+    if (legIndex < 0 || (state.phase === "broken_down" && !isPassedLeg(legIndex, state))) {
       continue;
     }
 
@@ -918,12 +1029,17 @@ function findCancelledStop(
   return null;
 }
 
+/** True when the leg's arrival order was served or skipped by the vehicle. */
+function isPassedLeg(legIndex: number, state: VehicleSimulationState): boolean {
+  return state.phase === "completed" || legIndex < state.legIndex;
+}
+
 function cancelledStopPosition(
   legIndex: number,
   state: VehicleSimulationState,
   commitment: RouteCommitment,
 ): CancelledStopPosition {
-  if (state.phase === "completed" || legIndex < state.legIndex) {
+  if (isPassedLeg(legIndex, state)) {
     return "passed";
   }
   if (legIndex === state.legIndex && state.phase === "servicing") {
@@ -1039,8 +1155,7 @@ function failure(
 
 /**
  * Compile-time exhaustiveness guard for the switch in identifyAffectedEntities.
- * At runtime it returns a structured failure for the deferred event type
- * (vehicle_broken_down) and for any malformed event.
+ * At runtime it returns a structured failure for a malformed event.
  */
 function unsupportedEvent(event: never): AffectedEntityFailure {
   const type = (event as { readonly type?: unknown }).type;

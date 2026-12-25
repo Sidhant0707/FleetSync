@@ -9,6 +9,7 @@ import {
   type ApiRequest,
 } from "./router.js";
 
+import { toEventDto } from "./dto.js";
 import { SimulationService } from "./simulationService.js";
 
 const SCENARIO_KEYS = [
@@ -217,6 +218,22 @@ describe("frontend/backend DTO contract", () => {
     ).toEqual(
       [...EVENT_KEYS].sort(),
     );
+  });
+
+  it("maps a breakdown event to the same event shape (M9)", () => {
+    const base = {
+      seq: 7,
+      simTime: 5,
+      type: "vehicle.broken_down",
+      vehicleId: "v1",
+      routeId: "route-v1",
+      legIndex: 1,
+      releasedOrderIds: ["B"],
+    } as const;
+    const onEdge = toEventDto({ ...base, edgeId: "A-B", nodeId: null });
+    expect(Object.keys(onEdge).sort()).toEqual([...EVENT_KEYS].sort());
+    expect(onEdge).toMatchObject({ type: "vehicle.broken_down", vehicleId: "v1", edgeId: "A-B", nodeId: null });
+    expect(toEventDto({ ...base, edgeId: null, nodeId: "A" })).toMatchObject({ edgeId: null, nodeId: "A" });
   });
 
   it("keeps the advance response shape stable", () => {

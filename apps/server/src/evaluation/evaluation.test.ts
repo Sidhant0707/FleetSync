@@ -158,6 +158,95 @@ describe("S6_cancellation (M7.5)", () => {
   });
 });
 
+describe("S3_breakdown (M9)", () => {
+  it("breaks one vehicle at 25% of the makespan that still had an order to serve", () => {
+    for (const [tier, seed] of [["A", 5], ["B", 2], ["C", 7]] as const) {
+      const instance = generateInstance(tier, seed);
+      const baseline = runBaseline(instance);
+      const events = buildScenario("S3_breakdown", instance, baseline);
+      const time = Math.max(1, Math.round(baseline.makespan * 0.25));
+      expect(events).toHaveLength(1);
+      const event = events[0];
+      if (event?.type !== "vehicle_broken_down") throw new Error("expected a breakdown");
+      expect(event.effectiveTime).toBe(time);
+      const later = [...baseline.servedAt].filter(
+        ([orderId, at]) => at > time && baseline.servedBy.get(orderId) === event.vehicleId,
+      );
+      expect(later.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("refuses to run without a vehicle that still has work", () => {
+    const instance = generateInstance("A", 5);
+    const baseline = runBaseline(instance);
+    expect(() => buildScenario("S3_breakdown", instance, { ...baseline, servedAt: new Map() })).toThrow(
+      /S3_breakdown needs a vehicle/,
+    );
+  });
+
+  it("static-only loses exactly the orders the vehicle left; cold and FleetSync reassign them within capacity", () => {
+    const reassigned = { cold: 0, fleetsync: 0, fleetsync_reassign: 0 };
+    for (const [tier, seed] of [["A", 1], ["A", 2], ["B", 1]] as const) {
+      const instance = generateInstance(tier, seed);
+      const baseline = runBaseline(instance);
+      const events = buildScenario("S3_breakdown", instance, baseline);
+      const event = events[0];
+      if (event?.type !== "vehicle_broken_down") throw new Error("expected a breakdown");
+      const left = [...baseline.servedAt].filter(
+        ([orderId, at]) => at > event.effectiveTime && baseline.servedBy.get(orderId) === event.vehicleId,
+      ).length;
+      const run = (strategy: (typeof STRATEGIES)[number]) =>
+        runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+
+      expect(run("static_only")).toMatchObject({
+        brokenVehicles: 1,
+        releasedOrders: left,
+        unassignedOrders: left,
+        poolInsertions: 0,
+        delivered: instance.orders.length - left,
+        completed: true,
+        affectingEvents: 1,
+        invariantViolations: 0,
+      });
+      for (const strategy of ["cold", "fleetsync", "fleetsync_reassign"] as const) {
+        const m = run(strategy);
+        expect(m).toMatchObject({ brokenVehicles: 1, releasedOrders: left, blockedVehicles: 0, invariantViolations: 0 });
+        expect(m.poolInsertions + m.unassignedOrders).toBe(left);
+        expect(m.delivered).toBe(instance.orders.length - m.unassignedOrders);
+        // The other vehicles' own stops never change vehicle.
+        expect(m.reassignedOrders).toBe(m.poolInsertions);
+        reassigned[strategy] += m.poolInsertions;
+      }
+    }
+    // Same insertion planner, same capacity: here all three place as many.
+    expect(reassigned.cold).toBeGreaterThan(0);
+    expect(reassigned.fleetsync).toBe(reassigned.cold);
+    expect(reassigned.fleetsync_reassign).toBe(reassigned.cold);
+  });
+
+  it("cold keeps nothing for a vehicle that breaks down while holding an unreachable order", () => {
+    const instance = generateInstance("A", 5);
+    const baseline = runBaseline(instance);
+    const isolation = buildScenario("S2_isolation", instance, baseline);
+    const first = isolation[0];
+    if (first === undefined || first.type !== "road_closed") throw new Error("expected closures");
+    const target = instance.buildGraph().getEdge(first.edgeId).toNodeId;
+    const orderId = instance.orders.find((o) => o.nodeId === target)?.id ?? "";
+    const vehicleId = baseline.servedBy.get(orderId) ?? "";
+    for (const effectiveTime of [first.effectiveTime + 1, baseline.makespan - 1]) {
+      const events = [...isolation, { id: "bd", type: "vehicle_broken_down" as const, effectiveTime, vehicleId }];
+      for (const strategy of STRATEGIES) {
+        const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+        expect(`${strategy}: ${String(m.invariantViolations)}`).toBe(`${strategy}: 0`);
+        if (strategy === "cold" || strategy === "fleetsync") {
+          expect(m).toMatchObject({ unreachable: 0 });
+          expect(m.unassignedOrders).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+});
+
 describe("cancelling a held order (M8.1)", () => {
   it("every strategy keeps the engine map consistent when an isolated (held) order is cancelled later", () => {
     const instance = generateInstance("A", 5);
@@ -282,7 +371,7 @@ describe("churnBetween", () => {
 
 describe("benchmark report", () => {
   it("runs a small grid and renders CSV and markdown", () => {
-    const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S2_closure"] as const, seeds: [1, 2], strategies: STRATEGIES };
+    const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S3_breakdown"] as const, seeds: [1, 2], strategies: STRATEGIES };
     const rows = runBenchmark(config);
     expect(rows).toHaveLength(2 * 2 * STRATEGIES.length);
     const csv = toCsv(rows).trim().split("\n");
@@ -290,7 +379,8 @@ describe("benchmark report", () => {
     expect(csv).toHaveLength(rows.length + 1);
     const md = toMarkdown(rows, config, "test");
     expect(md).toContain("## Tier A");
-    expect(md).toContain("### S2_closure");
+    expect(md).toContain("### S3_breakdown");
+    expect(md).toContain("broken-down vehicles = 2; orders released/reassigned/left unassigned: static_only ");
     expect(md).toContain("| fleetsync |");
     expect(md).toContain("| fleetsync_reassign |");
     expect(md).toContain("| Reassignment (M8.5) |");
@@ -326,14 +416,19 @@ describe("benchmark report", () => {
         for (const strategy of STRATEGIES) {
           const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
           expect(m.committedPreserved).toBe(m.committedChecked);
-          if (strategy === "fleetsync_reassign") {
+          const reacts = strategy !== "naive" && strategy !== "static_only";
+          if (strategy === "fleetsync_reassign" || (scenario === "S3_breakdown" && reacts)) {
             // An order changes vehicle only by a release then a pool insertion.
             expect(m.reassignedOrders).toBeLessThanOrEqual(m.poolInsertions);
             expect(m.poolInsertions).toBeLessThanOrEqual(m.releasedOrders);
+          } else if (scenario === "S3_breakdown") {
+            // No reaction: every order the broken vehicle left is lost.
+            expect(m).toMatchObject({ reassignedOrders: 0, poolInsertions: 0, unassignedOrders: m.releasedOrders });
           } else {
             expect(m.reassignedOrders).toBe(0);
             expect(m.unassignedOrders + m.releasedOrders + m.poolInsertions).toBe(0);
           }
+          expect(m.brokenVehicles).toBeLessThanOrEqual(scenario === "S3_breakdown" ? 1 : 0);
           expect(m.modifiedRoutes).toBeLessThanOrEqual(m.activeRoutes);
           expect(m.invertedPairs).toBeLessThanOrEqual(m.comparablePairs);
           expect(m.latenciesMs).toHaveLength(events.length);
