@@ -27,6 +27,8 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  *                      still serve at least one order strictly after that
  *                      instant, so it always leaves orders behind. No such
  *                      vehicle is an error.
+ *   S3_breakdown_return  as S3_breakdown, and the vehicle is repaired where it
+ *                      stands at 50% (M11).
  *   S4_new_orders      ceil(10% of orders) new orders arrive one by one, evenly
  *                      spread over 10% to 50% of the makespan (M10), each at a
  *                      random node that has no order and is not the depot,
@@ -43,6 +45,7 @@ export const SCENARIOS = [
   "S6_cancellation",
   "S3_breakdown",
   "S4_new_orders",
+  "S3_breakdown_return",
 ] as const;
 
 export type ScenarioId = (typeof SCENARIOS)[number];
@@ -166,7 +169,8 @@ export function buildScenario(
       return events;
     }
 
-    case "S3_breakdown": {
+    case "S3_breakdown":
+    case "S3_breakdown_return": {
       const time = at(0.25);
       const eligible = [
         ...new Set(
@@ -180,10 +184,13 @@ export function buildScenario(
       const vehicleId = eligible[Math.floor(random() * eligible.length)];
       if (vehicleId === undefined) {
         throw new Error(
-          `S3_breakdown needs a vehicle with an order served after t=${String(time)}, but tier ${instance.tier} seed ${String(instance.seed)} has none`,
+          `${scenario} needs a vehicle with an order served after t=${String(time)}, but tier ${instance.tier} seed ${String(instance.seed)} has none`,
         );
       }
-      return [{ id: id(), type: "vehicle_broken_down", effectiveTime: time, vehicleId }];
+      const breakdown: OperationalEvent = { id: id(), type: "vehicle_broken_down", effectiveTime: time, vehicleId };
+      return scenario === "S3_breakdown"
+        ? [breakdown]
+        : [breakdown, { id: id(), type: "vehicle_available", effectiveTime: at(0.5), vehicleId }];
     }
 
     case "S4_new_orders": {

@@ -30,6 +30,7 @@ import type { Order, RoadEdge, SoftTimeWindow, Vehicle } from "./types.js";
  *   - travel_time_changed whose multiplier equals the edge's current one
  *   - order_cancelled for an order that is already cancelled
  *   - vehicle_broken_down for a vehicle that is already broken down
+ *   - vehicle_available for a vehicle that is not broken down
  * A duplicate event ID is always a rejection, never a no-op.
  *
  * Reachability
@@ -51,9 +52,12 @@ import type { Order, RoadEdge, SoftTimeWindow, Vehicle } from "./types.js";
  *   - Cancelling an order in any state other than delivered is valid; what
  *     cancelling an assigned order means for a route is a repair concern.
  *   - vehicle_broken_down is valid for any known vehicle, also one without a
- *     route or one that already completed it. The breakdown is permanent:
- *     there is no repair event. What happens to its orders is the
+ *     route or one that already completed it. It lasts until a
+ *     vehicle_available event (M11). What happens to its orders is the
  *     orchestrator's concern (M9).
+ *   - vehicle_available (M11) is valid for any known vehicle. The vehicle is
+ *     repaired where it stands; how it continues is the orchestrator's
+ *     concern.
  *
  * Purity
  * ------
@@ -72,6 +76,7 @@ export const OPERATIONAL_EVENT_TYPES = [
   "order_created",
   "order_cancelled",
   "vehicle_broken_down",
+  "vehicle_available",
 ] as const;
 
 export type OperationalEventType = (typeof OPERATIONAL_EVENT_TYPES)[number];
@@ -119,13 +124,19 @@ export interface VehicleBrokenDownEvent extends OperationalEventBase {
   readonly vehicleId: string;
 }
 
+export interface VehicleAvailableEvent extends OperationalEventBase {
+  readonly type: "vehicle_available";
+  readonly vehicleId: string;
+}
+
 export type OperationalEvent =
   | RoadClosedEvent
   | RoadReopenedEvent
   | TravelTimeChangedEvent
   | OrderCreatedEvent
   | OrderCancelledEvent
-  | VehicleBrokenDownEvent;
+  | VehicleBrokenDownEvent
+  | VehicleAvailableEvent;
 
 /** The only RoadGraph surface validation may use. Both methods are read-only. */
 export type OperationalGraphView = Pick<RoadGraph, "hasNode" | "getEdge">;
@@ -218,6 +229,8 @@ export function validateOperationalEvent(
       return validateOrderCancelled(event, context);
     case "vehicle_broken_down":
       return validateVehicleBrokenDown(event, context);
+    case "vehicle_available":
+      return validateVehicleAvailable(event, context);
     default:
       return unknownEventType(event);
   }
@@ -345,6 +358,21 @@ function validateVehicleBrokenDown(
   }
 
   return accept(vehicle.status === "broken_down");
+}
+
+function validateVehicleAvailable(
+  event: VehicleAvailableEvent,
+  context: OperationalEventContext,
+): OperationalEventValidationResult {
+  const vehicle = context.vehicles.get(event.vehicleId);
+  if (vehicle === undefined) {
+    return reject(
+      "UNKNOWN_VEHICLE",
+      `Event ${event.id} references unknown vehicle ID: ${event.vehicleId}`,
+    );
+  }
+
+  return accept(vehicle.status !== "broken_down");
 }
 
 /**

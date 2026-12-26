@@ -5,6 +5,7 @@ import { checkFleetInvariants } from "../domain/fleetInvariants.js";
 import { planInsertion, planInsertionModeB } from "../domain/insertionPlanner.js";
 import type { OperationalEvent } from "../domain/operationalEvents.js";
 import { OperationalEventProcessor } from "../domain/operationalEventProcessor.js";
+import { planReturn } from "../domain/returnPlanner.js";
 import type { RoadGraph } from "../domain/RoadGraph.js";
 import { SimulationEngine } from "../domain/simulation.js";
 import { buildCostMatrix, getCost } from "../domain/travelCost.js";
@@ -49,13 +50,25 @@ import type { BenchmarkInstance } from "./instance.js";
  * unassigned. Naive and static-only do not react, so it is lost. Cold inserts
  * it with the same planner as FleetSync, then re-plans every vehicle, exactly
  * as after a breakdown. FleetSync uses the orchestrator. Only fleetsync_full
- * may send out vehicles that are parked at the depot.
+ * (and fleetsync_multitrip) may send out vehicles that are parked at the depot.
+ *
+ * Repaired vehicle (M11, S3_breakdown_return): in every strategy it continues
+ * from where it broke down. Naive and static-only do not re-plan: the vehicle
+ * resumes its old route, with every order it had left. Cold lets it take
+ * waiting orders with the same planner as FleetSync, then re-plans every
+ * vehicle. FleetSync uses the orchestrator. In this scenario the simulation
+ * stays open until the last event for every strategy, so that nobody loses the
+ * repaired vehicle because all the others happen to be home already.
+ *
+ * Next trips (M11): only fleetsync_multitrip sends a vehicle out again once it
+ * is home. It also stays open until the last event in every scenario.
  */
 
 /**
  * fleetsync_reassign (M8.5): fleetsync with unreachablePolicy "reassign".
- * fleetsync_full (M10): fleetsync with PRODUCT_POLICIES, that is "reassign"
- * plus reserveVehicles "dispatch".
+ * fleetsync_full (M10): "reassign" plus reserveVehicles "dispatch".
+ * fleetsync_multitrip (M11): fleetsync with PRODUCT_POLICIES, that is
+ * fleetsync_full plus homeVehicles "next_trip".
  */
 export const STRATEGIES = [
   "naive",
@@ -64,6 +77,7 @@ export const STRATEGIES = [
   "fleetsync",
   "fleetsync_reassign",
   "fleetsync_full",
+  "fleetsync_multitrip",
 ] as const;
 export type StrategyId = (typeof STRATEGIES)[number];
 
@@ -94,6 +108,17 @@ export interface RunMetrics {
   readonly createdDelivered: number;
   /** Sum over delivered new orders of delivery time minus arrival time. */
   readonly createdWaitTotal: number;
+  /**
+   * Repaired vehicles that continued, and the orders they were given at that
+   * moment (M11). For a strategy without re-planning: its own old orders.
+   */
+  readonly returnedVehicles: number;
+  readonly returnedOrders: number;
+  /** Sum of all delivery times; divided by `delivered`, the mean one (M11). */
+  readonly deliveryTimeTotal: number;
+  /** Trips after a vehicle's first one, and their orders at departure (M11). */
+  readonly nextTrips: number;
+  readonly nextTripOrders: number;
   /** Parked vehicles sent out, and the orders they left the depot with (M10). */
   readonly dispatchedVehicles: number;
   readonly dispatchedOrders: number;
@@ -164,16 +189,25 @@ export function runStrategy(
     closedEdgePolicy: "block",
   });
   engine.start();
+  if (events.some((event) => event.type === "vehicle_available")) {
+    engine.keepOpen();
+  }
 
   const orchestrator =
-    strategy === "fleetsync" || strategy === "fleetsync_reassign" || strategy === "fleetsync_full"
+    strategy === "fleetsync" ||
+    strategy === "fleetsync_reassign" ||
+    strategy === "fleetsync_full" ||
+    strategy === "fleetsync_multitrip"
       ? new OperationalEventOrchestrator({
           engine,
           graph,
           orders: instance.orders,
           vehicles: instance.vehicles,
           ...(strategy === "fleetsync_reassign" ? { unreachablePolicy: "reassign" as const } : {}),
-          ...(strategy === "fleetsync_full" ? PRODUCT_POLICIES : {}),
+          ...(strategy === "fleetsync_full"
+            ? { unreachablePolicy: "reassign" as const, reserveVehicles: "dispatch" as const }
+            : {}),
+          ...(strategy === "fleetsync_multitrip" ? PRODUCT_POLICIES : {}),
         })
       : null;
   const processor =
@@ -200,7 +234,6 @@ export function runStrategy(
   let invariantViolations = 0;
   let releasedOrders = 0;
   let poolInsertions = 0;
-  let dispatchedOrders = 0;
 
   const held = (): ReadonlyMap<string, string> =>
     orchestrator !== null
@@ -238,11 +271,23 @@ export function runStrategy(
     }).violations.length;
   };
 
+  /**
+   * Advances simulated time; returns the stops of trips that left on the way
+   * (M11), which are added stops like those of any other departure.
+   */
+  const advance = (time: number): number => {
+    if (orchestrator === null) {
+      engine.advanceTo(time);
+      return 0;
+    }
+    return orchestrator.advanceTo(time).departures.filter((a) => a.kind === "dispatched").length;
+  };
+
   for (const event of [...events].sort((a, b) => a.effectiveTime - b.effectiveTime)) {
     // Bring the engine to the event time outside the timed section, so the
     // latency measures handling only, not simulated travel.
     if (engine.getState().simTime < event.effectiveTime && engine.getState().status === "running") {
-      engine.advanceTo(event.effectiveTime);
+      stopChurn += advance(event.effectiveTime);
     }
     const before = remainingSequences(engine);
     const snapshot = engine.getRouteProgressSnapshot();
@@ -260,16 +305,18 @@ export function runStrategy(
         result.repair?.status === "completed" ||
         result.repair?.status === "cancellation" ||
         result.repair?.status === "breakdown" ||
-        result.repair?.status === "new_order"
+        result.repair?.status === "new_order" ||
+        result.repair?.status === "vehicle_return"
       ) {
         for (const a of result.repair.assignments) {
           if (a.kind === "released") releasedOrders += 1;
           if (a.kind === "inserted") poolInsertions += 1;
-          if (a.kind === "dispatched") dispatchedOrders += 1;
         }
       }
       if (
-        (result.repair?.status === "breakdown" || result.repair?.status === "new_order") &&
+        (result.repair?.status === "breakdown" ||
+          result.repair?.status === "new_order" ||
+          result.repair?.status === "vehicle_return") &&
         result.repair.assignments.some((a) => a.kind === "inserted" && a.mode === "B")
       ) {
         fallbackEvents += 1;
@@ -289,6 +336,9 @@ export function runStrategy(
         }
         if (event.type === "vehicle_broken_down") {
           releasedOrders += stopVehicle(engine, event.vehicleId, coldHeld);
+        }
+        if (event.type === "vehicle_available") {
+          returnVehicle(engine, graph, coldOrders, instance.vehicles, event.vehicleId, strategy === "cold");
         }
         if (event.type === "order_created" && engine.registerOrder(event.orderId).ok) {
           const { orderId: createdId, nodeId, demand } = event;
@@ -349,8 +399,10 @@ export function runStrategy(
       }
     }
 
+    const later = [...afterSnapshot.finishedTrips.map((t) => t.vehicleState), ...afterSnapshot.vehicleStates];
     snapshot.vehicleStates.forEach((state) => {
-      const now = afterSnapshot.vehicleStates.find((s) => s.vehicleId === state.vehicleId);
+      // The same trip: by now the vehicle may be on its next one (M11).
+      const now = later.find((s) => s.vehicleId === state.vehicleId && s.routeId === state.routeId);
       const items: [readonly string[], readonly string[] | undefined][] = [
         [state.completedEdgeIds, now?.completedEdgeIds],
         [state.servedOrderIds, now?.servedOrderIds],
@@ -371,8 +423,10 @@ export function runStrategy(
     check();
   }
 
+  // No further events: an open simulation may end once everybody is home.
+  engine.close();
   if (engine.getState().status === "running") {
-    engine.advanceTo(Math.max(options.horizon, engine.getState().simTime));
+    stopChurn += advance(Math.max(options.horizon, engine.getState().simTime));
   }
   check();
 
@@ -384,7 +438,15 @@ export function runStrategy(
     const arrived = createdAt.get(d.orderId);
     return arrived === undefined ? [] : [d.deliveredAtSimTime - arrived];
   });
-  const finalRoutes = engine.getRouteProgressSnapshot().routes;
+  const final = engine.getRouteProgressSnapshot();
+  const finalRoutes = [...final.finishedTrips.map((t) => t.route), ...final.routes];
+  const finalStates = [...final.finishedTrips.map((t) => t.vehicleState), ...final.vehicleStates];
+  const departed = engine.getEvents().flatMap((e) => (e.type === "vehicle.dispatched" ? [e] : []));
+  const firstTrips = departed.filter((e) => e.tripNumber === 1);
+  const nextTrips = departed.filter((e) => e.tripNumber > 1);
+  const returns = engine.getEvents().flatMap((e) => (e.type === "vehicle.available" ? [e] : []));
+  const ordersOf = (list: readonly { readonly orderIds: readonly string[] }[]): number =>
+    list.reduce((sum, e) => sum + e.orderIds.length, 0);
   return Object.freeze({
     strategy,
     totalOrders: instance.orders.length + createdAt.size,
@@ -397,15 +459,20 @@ export function runStrategy(
     createdOrders: createdAt.size,
     createdDelivered: createdWaits.length,
     createdWaitTotal: createdWaits.reduce((sum, wait) => sum + wait, 0),
-    dispatchedVehicles: engine.getEvents().filter((e) => e.type === "vehicle.dispatched").length,
-    dispatchedOrders,
+    deliveryTimeTotal: state.deliveries.reduce((sum, d) => sum + d.deliveredAtSimTime, 0),
+    returnedVehicles: returns.length,
+    returnedOrders: ordersOf(returns),
+    nextTrips: nextTrips.length,
+    nextTripOrders: ordersOf(nextTrips),
+    dispatchedVehicles: firstTrips.length,
+    dispatchedOrders: ordersOf(firstTrips),
     delivered: state.deliveries.length,
     unreachable: [...held().keys()].filter((id) => !state.deliveries.some((d) => d.orderId === id)).length,
     blockedVehicles: state.vehicles.filter((v) => v.phase === "blocked").length,
     completed: state.status === "completed",
     makespan: state.completedAtSimTime,
-    totalTravelTime: state.vehicles.reduce((sum, v) => sum + v.totalTravelTime, 0),
-    vehiclesUsed: finalRoutes.filter((r) => r.legs.length > 1).length,
+    totalTravelTime: finalStates.reduce((sum, v) => sum + v.totalTravelTime, 0),
+    vehiclesUsed: new Set(finalRoutes.filter((r) => r.legs.length > 1).map((r) => r.vehicleId)).size,
     events: events.length,
     affectingEvents,
     latencyMeanMs: latencies.length === 0 ? 0 : latencies.reduce((a, b) => a + b, 0) / latencies.length,
@@ -459,6 +526,47 @@ function stopVehicle(engine: SimulationEngine, vehicleId: string, held: Map<stri
     }
   }
   return released;
+}
+
+/**
+ * Lets a repaired vehicle continue (M11). With `replan` it takes waiting
+ * orders (planReturn), as FleetSync's does; without, it resumes its old route
+ * from where it stands. A vehicle at the depot has nothing to resume.
+ */
+function returnVehicle(
+  engine: SimulationEngine,
+  graph: RoadGraph,
+  orders: readonly Order[],
+  vehicles: readonly Vehicle[],
+  vehicleId: string,
+  replan: boolean,
+): void {
+  const snapshot = engine.getRouteProgressSnapshot();
+  const expectedRoute = snapshot.routes.find((r) => r.vehicleId === vehicleId);
+  const expectedVehicleState = snapshot.vehicleStates.find((s) => s.vehicleId === vehicleId);
+  if (expectedRoute === undefined || expectedVehicleState?.phase !== "broken_down") {
+    return;
+  }
+  const request = { vehicleId, expectedSimTime: snapshot.simTime, expectedRoute, expectedVehicleState };
+  if (!replan) {
+    engine.returnToService({ ...request, newRoute: { ...expectedRoute, version: expectedRoute.version + 1 } });
+    return;
+  }
+  const planned = planReturn({
+    snapshot,
+    graph,
+    depotNodeId: engine.getState().depotNodeId,
+    orders,
+    vehicles,
+    vehicleId,
+    waitingOrderIds: engine
+      .getOrderAssignments()
+      .filter((a) => a.state === "unassigned")
+      .map((a) => a.orderId),
+  });
+  if (planned.ok && planned.plan.kind === "resume") {
+    engine.returnToService({ ...request, newRoute: planned.plan.route });
+  }
 }
 
 /**
@@ -688,6 +796,7 @@ function lcsLength(a: readonly string[], b: readonly string[]): number {
  * affects a route when its order is a stop the vehicle has not passed yet. A
  * breakdown affects a route when the vehicle leaves an undelivered stop. A new
  * order is on no route yet, but the plan must change to serve it: it counts.
+ * So does a repaired vehicle that stands on the road (M11).
  */
 function isAffecting(event: OperationalEvent, snapshot: ReturnType<SimulationEngine["getRouteProgressSnapshot"]>): boolean {
   const input = { routes: snapshot.routes, vehicleStates: snapshot.vehicleStates };
@@ -707,6 +816,9 @@ function isAffecting(event: OperationalEvent, snapshot: ReturnType<SimulationEng
   }
   if (event.type === "order_created") {
     return true;
+  }
+  if (event.type === "vehicle_available") {
+    return snapshot.vehicleStates.some((s) => s.vehicleId === event.vehicleId && s.phase === "broken_down");
   }
   if (event.type !== "road_closed" && event.type !== "travel_time_changed") {
     return false;

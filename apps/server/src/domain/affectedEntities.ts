@@ -4,6 +4,7 @@ import type {
   RoadClosedEvent,
   RoadReopenedEvent,
   TravelTimeChangedEvent,
+  VehicleAvailableEvent,
   VehicleBrokenDownEvent,
 } from "./operationalEvents.js";
 import type { ExpandedRoute, RouteLeg } from "./routeExpansion.js";
@@ -112,6 +113,9 @@ import type { VehiclePhase, VehicleSimulationState } from "./simulation.js";
  *                          reports no affected routes: no other route is
  *                          invalidated, and the redistribution decides which
  *                          routes change.
+ *   - vehicle_available (M11): validates the route input, then reports the
+ *                          vehicle's route and phase, or null when it has
+ *                          none. No route is invalidated by it.
  * The commitment-resolving events (closure, retime and reopening) all validate
  * the route input, so a corrupt snapshot is reported rather than ignored.
  *
@@ -137,7 +141,8 @@ export type AffectednessEvent =
   | TravelTimeChangedEvent
   | OrderCreatedEvent
   | OrderCancelledEvent
-  | VehicleBrokenDownEvent;
+  | VehicleBrokenDownEvent
+  | VehicleAvailableEvent;
 
 /** Position of one edge in a route: leg, then edge within that leg. */
 export interface RouteEdgePosition {
@@ -288,6 +293,20 @@ export interface VehicleBrokenDownAffectedResult {
   readonly affectedRoutes: readonly [];
 }
 
+export interface VehicleAvailableAffectedResult {
+  readonly ok: true;
+  readonly kind: "vehicle_available";
+  readonly vehicleId: string;
+  /** Null when the vehicle has no committed route. */
+  readonly route: {
+    readonly routeId: string;
+    readonly routeVersion: number;
+    /** `broken_down` when it stopped on the road, `completed` at the depot. */
+    readonly phase: VehiclePhase;
+  } | null;
+  readonly affectedRoutes: readonly [];
+}
+
 export type AffectedEntityResult =
   | RoadClosedAffectedResult
   | TravelTimeChangedAffectedResult
@@ -295,6 +314,7 @@ export type AffectedEntityResult =
   | OrderCreatedAffectedResult
   | OrderCancelledAffectedResult
   | VehicleBrokenDownAffectedResult
+  | VehicleAvailableAffectedResult
   | AffectedEntityFailure;
 
 // ---------------------------------------------------------------------------
@@ -455,6 +475,29 @@ export function identifyAffectedEntities(
         kind: "vehicle_broken_down",
         vehicleId: event.vehicleId,
         route: findBrokenVehicleRoute(resolved.entries, event.vehicleId),
+        affectedRoutes: NO_ROUTES,
+      });
+    }
+
+    case "vehicle_available": {
+      const resolved = resolveInput(input);
+      if (!resolved.ok) {
+        return resolved;
+      }
+
+      const entry = resolved.entries.find(({ route }) => route.vehicleId === event.vehicleId);
+      return Object.freeze({
+        ok: true,
+        kind: "vehicle_available",
+        vehicleId: event.vehicleId,
+        route:
+          entry === undefined
+            ? null
+            : Object.freeze({
+                routeId: entry.route.routeId,
+                routeVersion: entry.route.version,
+                phase: entry.state.phase,
+              }),
         affectedRoutes: NO_ROUTES,
       });
     }
@@ -684,6 +727,29 @@ function resolveBrokenDown(
         : resolveBlocked(route, state);
 
   return stopped.ok ? buildCommitment(route, state, null, null) : stopped;
+}
+
+/**
+ * Where a broken-down vehicle would continue if it returned to service (M11):
+ * `edgeIndexInLeg` edges of its current leg stay as they are, namely the ones
+ * it completed and the one it stopped on. If it broke down while servicing,
+ * the whole leg is driven. The vehicle continues from the end of that part.
+ */
+export function standingPosition(
+  route: ExpandedRoute,
+  state: VehicleSimulationState,
+): RouteEdgePosition {
+  const { legIndex } = state;
+  if (state.currentEdgeId !== null) {
+    return { legIndex, edgeIndexInLeg: state.edgeIndexInLeg + 1 };
+  }
+  const interruptedService = state.completedLegIndexes.length > legIndex;
+  return {
+    legIndex,
+    edgeIndexInLeg: interruptedService
+      ? (route.legs[legIndex]?.edgeIds.length ?? 0)
+      : state.edgeIndexInLeg,
+  };
 }
 
 interface ExpectedHistory {

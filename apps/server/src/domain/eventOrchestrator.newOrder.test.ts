@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   OperationalEventOrchestrator,
-  PRODUCT_POLICIES,
   type OrchestratedEventResult,
   type RepairReport,
   type ReserveVehiclePolicy,
@@ -86,7 +85,10 @@ function harness(options: Options = {}): Harness {
     orders,
     vehicles,
     ...(options.reserve === undefined ? {} : { reserveVehicles: options.reserve }),
-    ...(options.product === true ? PRODUCT_POLICIES : {}),
+    // The product policies as of M10, without next trips (M11).
+    ...(options.product === true
+      ? { unreachablePolicy: "reassign" as const, reserveVehicles: "dispatch" as const }
+      : {}),
   });
   const h: Harness = { engine, graph, orchestrator, vehicles, between: [] };
   // Each of these starts a transaction: the state before it must be consistent.

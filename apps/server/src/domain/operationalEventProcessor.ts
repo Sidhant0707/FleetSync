@@ -100,7 +100,8 @@ import type { Order, Vehicle } from "./types.js";
  * `vehicle_broken_down` (M9) marks the vehicle `broken_down` in the registry
  * only, in the same way: stopping it in the engine and redistributing its
  * orders is the orchestrator's job. A second breakdown of the same vehicle is
- * therefore a no-op. Rejected and time-not-reached events do not consume their
+ * therefore a no-op, until `vehicle_available` (M11) sets it back to `idle`;
+ * letting it continue in the engine is again the orchestrator's job. Rejected and time-not-reached events do not consume their
  * event ID.
  *
  * Order status (M7.0)
@@ -122,6 +123,12 @@ export interface OperationalEventProcessorOptions {
   readonly graph: RoadGraph;
   readonly orders: readonly Order[];
   readonly vehicles: readonly Vehicle[];
+  /**
+   * How to bring the engine to an event's effective time (M11). Default: the
+   * engine's `advanceTo`. The orchestrator passes its own, which may send
+   * vehicles out again on the way.
+   */
+  readonly advance?: (targetTime: number) => readonly SimulationEvent[];
 }
 
 export type TimeNotReachedReason =
@@ -182,9 +189,11 @@ export class OperationalEventProcessor {
   readonly #orders = new Map<string, Order>();
   readonly #vehicles = new Map<string, Vehicle>();
   readonly #seenEventIds = new Set<string>();
+  readonly #advance: (targetTime: number) => readonly SimulationEvent[];
 
   constructor(options: OperationalEventProcessorOptions) {
     this.#engine = options.engine;
+    this.#advance = options.advance ?? ((targetTime) => options.engine.advanceTo(targetTime));
     this.#graph = options.graph;
 
     for (const order of options.orders) {
@@ -219,8 +228,8 @@ export class OperationalEventProcessor {
 
   /**
    * Vehicles known to the processor, in registration order. A vehicle with an
-   * applied breakdown reads `broken_down` (M9); every other status is the one
-   * supplied at construction.
+   * applied breakdown reads `broken_down` (M9), one repaired since then `idle`
+   * (M11); every other status is the one supplied at construction.
    */
   getVehicles(): readonly Vehicle[] {
     return Object.freeze([...this.#vehicles.values()]);
@@ -242,7 +251,7 @@ export class OperationalEventProcessor {
     }
 
     // Steps 1 and 2: advance; the engine settles every due transition.
-    const simulationEvents = this.#engine.advanceTo(event.effectiveTime);
+    const simulationEvents = this.#advance(event.effectiveTime);
 
     // Step 3: one consistent capture, strictly before the event is applied.
     const snapshot = this.#engine.getRouteProgressSnapshot();
@@ -317,6 +326,13 @@ export class OperationalEventProcessor {
             event.vehicleId,
             Object.freeze({ ...vehicle, status: "broken_down" }),
           );
+        }
+        break;
+      }
+      case "vehicle_available": {
+        const vehicle = this.#vehicles.get(event.vehicleId);
+        if (vehicle !== undefined) {
+          this.#vehicles.set(event.vehicleId, Object.freeze({ ...vehicle, status: "idle" }));
         }
         break;
       }

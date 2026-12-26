@@ -38,14 +38,16 @@ import type { Order, RoadEdge, Vehicle } from "./types.js";
  * edges only), every other modifiable edge of the route is open (the engine
  * accepts only open edges after the boundary), and the vehicle's capacity
  * holds with the order added (demand of every order assigned to it in the
- * engine map, served included; design v2.2). The lowest delta wins; ties by
+ * engine map, served included; design v2.2). Capacity holds per trip: what
+ * the vehicle delivered on an earlier trip no longer counts (M11). The lowest delta wins; ties by
  * vehicle ID, then position. Only leg L changes (into two legs); every other
  * leg keeps its edges and arrival order; later legs are renumbered and their
  * sequence numbers move up by one. Deterministic, no wall clock.
  */
 
 export interface InsertionInput {
-  readonly snapshot: Pick<RouteProgressSnapshot, "simTime" | "routes" | "vehicleStates">;
+  readonly snapshot: Pick<RouteProgressSnapshot, "simTime" | "routes" | "vehicleStates"> &
+    Partial<Pick<RouteProgressSnapshot, "finishedTrips">>;
   /** Current graph. Read only. */
   readonly graph: RoadGraph;
   readonly orders: readonly Order[];
@@ -112,13 +114,7 @@ export function planInsertion(input: InsertionInput): InsertionResult {
     return failure("INCONSISTENT_INPUT", `Order ${orderId} is unknown or not on the graph`);
   }
 
-  const demandOf = (id: string): number => input.orders.find((o) => o.id === id)?.demand ?? 0;
-  const assignedDemand = new Map<string, number>();
-  for (const a of input.assignments) {
-    if (a.state === "assigned" && a.vehicleId !== null) {
-      assignedDemand.set(a.vehicleId, (assignedDemand.get(a.vehicleId) ?? 0) + demandOf(a.orderId));
-    }
-  }
+  const assignedDemand = demandByVehicle(input);
 
   interface Best extends InsertionCandidate {
     readonly route: ExpandedRoute;
@@ -139,7 +135,7 @@ export function planInsertion(input: InsertionInput): InsertionResult {
       continue; // a vehicle without a committed route cannot take an order
     }
     if (state.phase === "completed" || state.phase === "broken_down") {
-      continue; // never re-dispatched (design Q3); broken down (M9)
+      continue; // home: a next trip is a dispatch (M11); broken down (M9)
     }
     if ((assignedDemand.get(vehicleId) ?? 0) + order.demand > vehicle.capacity) {
       continue;
@@ -241,6 +237,26 @@ export function planInsertion(input: InsertionInput): InsertionResult {
       ),
     ),
   });
+}
+
+/**
+ * Demand of every order assigned to each vehicle in the engine map, served
+ * ones included, except those delivered on a trip that is over (M11).
+ */
+function demandByVehicle(
+  input: Pick<InsertionInput, "snapshot" | "orders" | "assignments">,
+): ReadonlyMap<string, number> {
+  const earlier = new Set(
+    (input.snapshot.finishedTrips ?? []).flatMap((trip) => trip.vehicleState.servedOrderIds),
+  );
+  const demandOf = (id: string): number => input.orders.find((o) => o.id === id)?.demand ?? 0;
+  const demand = new Map<string, number>();
+  for (const a of input.assignments) {
+    if (a.state === "assigned" && a.vehicleId !== null && !earlier.has(a.orderId)) {
+      demand.set(a.vehicleId, (demand.get(a.vehicleId) ?? 0) + demandOf(a.orderId));
+    }
+  }
+  return demand;
 }
 
 /**
@@ -405,13 +421,7 @@ export function planInsertionModeB(input: ModeBInput): ModeBResult {
     return Object.freeze({ ok: false, reason: "INCONSISTENT_INPUT", detail: `Order ${orderId} is unknown or not on the graph` });
   }
 
-  const demandOf = (id: string): number => input.orders.find((o) => o.id === id)?.demand ?? 0;
-  const assignedDemand = new Map<string, number>();
-  for (const a of input.assignments) {
-    if (a.state === "assigned" && a.vehicleId !== null) {
-      assignedDemand.set(a.vehicleId, (assignedDemand.get(a.vehicleId) ?? 0) + demandOf(a.orderId));
-    }
-  }
+  const assignedDemand = demandByVehicle(input);
 
   interface Option {
     readonly vehicleId: string;
