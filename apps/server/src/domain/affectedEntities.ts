@@ -360,6 +360,7 @@ export function resolveRouteCommitment(
       return resolveIdle(route, state);
     case "traveling":
       return resolveTraveling(route, state);
+    case "waiting": // at the stop, like a vehicle in service (M12)
     case "servicing":
       return resolveServicing(route, state);
     case "blocked":
@@ -599,20 +600,20 @@ function resolveServicing(
   const leg = legAt(route, legIndex);
   if (leg === undefined) {
     return inconsistent(
-      `Vehicle ${state.vehicleId} is servicing at legIndex ${String(legIndex)}, outside route ${route.routeId} (${String(route.legs.length)} legs)`,
+      `Vehicle ${state.vehicleId} is ${state.phase} at legIndex ${String(legIndex)}, outside route ${route.routeId} (${String(route.legs.length)} legs)`,
     );
   }
 
   if (leg.arrivalOrderId === null) {
     return inconsistent(
-      `Vehicle ${state.vehicleId} is servicing after leg ${String(legIndex)}, which has no arrival order`,
+      `Vehicle ${state.vehicleId} is ${state.phase} after leg ${String(legIndex)}, which has no arrival order`,
     );
   }
 
   // The engine resets edgeIndexInLeg to 0 on arrival at a leg end.
   if (state.edgeIndexInLeg !== 0 || state.currentEdgeId !== null) {
     return inconsistent(
-      `Vehicle ${state.vehicleId} is servicing but reports edgeIndexInLeg ${String(state.edgeIndexInLeg)}, currentEdgeId ${String(state.currentEdgeId)}`,
+      `Vehicle ${state.vehicleId} is ${state.phase} but reports edgeIndexInLeg ${String(state.edgeIndexInLeg)}, currentEdgeId ${String(state.currentEdgeId)}`,
     );
   }
 

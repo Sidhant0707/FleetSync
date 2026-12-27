@@ -293,6 +293,7 @@ export function toEventDto(
 
     case "order.served":
     case "order.skipped":
+    case "vehicle.waiting":
       return {
         ...base,
         vehicleId: event.vehicleId,

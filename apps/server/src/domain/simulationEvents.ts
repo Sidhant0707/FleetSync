@@ -5,7 +5,8 @@
  * (Phase 3, M4), emitted only with closedEdgePolicy "block",
  * `order.skipped` (Phase 3, M7.1), emitted when a vehicle reaches a stop whose
  * service was cancelled, `vehicle.broken_down` (Phase 3, M9),
- * `vehicle.dispatched` (Phase 3, M10), and `vehicle.available` (Phase 3, M11).
+ * `vehicle.dispatched` (Phase 3, M10), `vehicle.available` (Phase 3, M11), and
+ * `vehicle.waiting` (Phase 3, M12).
  *
  * Every event carries a monotonic `seq` assigned by the log, so the log is a
  * total order and never needs re-sorting.
@@ -23,6 +24,7 @@ export type SimulationEventType =
   | "vehicle.broken_down"
   | "vehicle.dispatched"
   | "vehicle.available"
+  | "vehicle.waiting"
   | "simulation.completed";
 
 interface SimulationEventBase<TType extends SimulationEventType> {
@@ -162,6 +164,16 @@ export interface VehicleDispatchedEvent
   readonly orderIds: readonly string[];
 }
 
+/** The vehicle is at a stop before its time window opens (M12). */
+export interface VehicleWaitingEvent
+  extends SimulationEventBase<"vehicle.waiting"> {
+  readonly vehicleId: string;
+  readonly routeId: string;
+  readonly orderId: string;
+  readonly nodeId: string;
+  readonly untilSimTime: number;
+}
+
 export interface SimulationCompletedEvent
   extends SimulationEventBase<"simulation.completed"> {
   readonly servedOrderCount: number;
@@ -181,6 +193,7 @@ export type SimulationEvent =
   | VehicleStoppedEvent
   | VehicleDispatchedEvent
   | VehicleAvailableAgainEvent
+  | VehicleWaitingEvent
   | SimulationCompletedEvent;
 
 type WithoutSeq<TEvent> = TEvent extends SimulationEvent

@@ -1,15 +1,15 @@
 import { standingPosition } from "./affectedEntities.js";
 import {
+  fillTrip,
   freezeRoute,
   legsThrough,
   resolveWaitingOrders,
-  takeWhatFits,
   travelCosts,
 } from "./dispatchPlanner.js";
-import { nearestNeighbourOrder } from "./fallbackPlanner.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute } from "./routeExpansion.js";
-import { planFeasibleSequence, type SequenceLimits, type SequenceStop } from "./sequenceOptimizer.js";
+import { tripDeadline, type TimeRules } from "./schedule.js";
+import type { SequenceLimits } from "./sequenceOptimizer.js";
 import type { RouteProgressSnapshot, VehicleSimulationState } from "./simulation.js";
 import type { Order, Vehicle } from "./types.js";
 
@@ -34,6 +34,11 @@ import type { Order, Vehicle } from "./types.js";
  * Without any order it simply drives home. If there is no open way to the
  * depot it cannot return yet: `no_way_home`.
  *
+ * Orders that waited for this vehicle (`reservedOrderIds`, M12) are offered
+ * first, in the sequence they had on its route. With `time` the trip has to end
+ * within the maximum route duration counted from its departure, the time of the
+ * repair included, and lateness is part of the cost (see fillTrip).
+ *
  * Deterministic: no clock, randomness or I/O.
  */
 
@@ -48,6 +53,12 @@ export interface ReturnInput extends SequenceLimits {
   readonly vehicleId: string;
   /** Unassigned orders waiting for a vehicle. */
   readonly waitingOrderIds: readonly string[];
+  /** Those of them that waited for this vehicle, in route order (M12). */
+  readonly reservedOrderIds?: readonly string[];
+  /** Windows, lateness and the route limit (M12). Left out: ignored. */
+  readonly time?: TimeRules | undefined;
+  /** What another vehicle would charge for an order; see fillTrip (M12). */
+  readonly separately?: ((order: Order) => number) | undefined;
 }
 
 export type ReturnPlan =
@@ -95,9 +106,7 @@ export function planReturn(input: ReturnInput): ReturnResult {
     return failure("INCONSISTENT_INPUT", `Vehicle ${vehicleId} is on no leg of ${route.routeId}`);
   }
   const drivenEdgeIds = leg.edgeIds.slice(0, position.edgeIndexInLeg);
-  const lastEdgeId = drivenEdgeIds.at(-1);
-  const startNodeId =
-    lastEdgeId === undefined ? leg.fromNodeId : graph.getEdge(lastEdgeId).toNodeId;
+  const startNodeId = resumeNode(route, state, graph);
 
   const cost = travelCosts(graph, [startNodeId, depotNodeId, ...resolved.orders.map((o) => o.nodeId)]);
   if (!Number.isFinite(cost(startNodeId, depotNodeId))) {
@@ -111,25 +120,32 @@ export function planReturn(input: ReturnInput): ReturnResult {
   const delivered = input.orders
     .filter((o) => served.has(o.id))
     .reduce((sum, o) => sum + o.demand, 0);
-  const load = takeWhatFits(
-    resolved.orders.filter(
-      (o) => Number.isFinite(cost(startNodeId, o.nodeId)) && Number.isFinite(cost(o.nodeId, depotNodeId)),
-    ),
-    vehicle.capacity - delivered,
-  );
-
-  const stops: SequenceStop[] = load.map((o) => ({ id: o.id, nodeId: o.nodeId }));
-  const sequence = planFeasibleSequence({
+  const reserved = input.reservedOrderIds ?? [];
+  const rank = (o: Order): number => (reserved.includes(o.id) ? reserved.indexOf(o.id) : reserved.length);
+  const { time } = input;
+  const stops = fillTrip({
+    ...input,
+    orders: resolved.orders
+      .filter(
+        (o) => Number.isFinite(cost(startNodeId, o.nodeId)) && Number.isFinite(cost(o.nodeId, depotNodeId)),
+      )
+      .sort((a, b) => rank(a) - rank(b)),
+    freeCapacity: vehicle.capacity - delivered,
     startNodeId,
     endNodeId: depotNodeId,
-    stops: nearestNeighbourOrder(startNodeId, stops, cost),
     cost,
-    ...(input.moves === undefined ? {} : { moves: input.moves }),
-    ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
-    ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),
+    previousOrder: reserved,
+    timing:
+      time === undefined
+        ? undefined
+        : {
+            startTime: snapshot.simTime + edgeTimeLeft(state),
+            deadline: tripDeadline(state, snapshot.simTime, time),
+            serviceTimePerStop: time.serviceTimePerStop,
+            latenessWeight: time.latenessWeight,
+          },
   });
-  const ordered = sequence.order.map((id) => stops.find((s) => s.id === id) as SequenceStop);
-  const nodes = [startNodeId, ...ordered.map((s) => s.nodeId), depotNodeId];
+  const nodes = [startNodeId, ...stops.map((s) => s.nodeId), depotNodeId];
 
   return Object.freeze({
     ok: true,
@@ -148,16 +164,38 @@ export function planReturn(input: ReturnInput): ReturnResult {
           legStartNodeId: leg.fromNodeId,
           drivenEdgeIds,
           startNodeId,
-          stops: ordered,
+          stops,
         }),
       }),
-      sequence: Object.freeze([...sequence.order]),
+      sequence: Object.freeze(stops.map((stop) => stop.id)),
       cost: nodes.slice(1).reduce((sum, node, i) => sum + cost(nodes[i] as string, node), 0),
       expectedSimTime: snapshot.simTime,
       expectedRoute: route,
       expectedVehicleState: state,
     }),
   });
+}
+
+/**
+ * The node from which a broken-down vehicle can go on: the end of the edge it
+ * stopped on, or the node it stands at.
+ */
+export function resumeNode(
+  route: ExpandedRoute,
+  state: VehicleSimulationState,
+  graph: RoadGraph,
+): string {
+  const position = standingPosition(route, state);
+  const leg = route.legs[position.legIndex];
+  const lastEdgeId = leg?.edgeIds.slice(0, position.edgeIndexInLeg).at(-1);
+  return lastEdgeId === undefined
+    ? (leg?.fromNodeId ?? route.depotNodeId)
+    : graph.getEdge(lastEdgeId).toNodeId;
+}
+
+/** Time it needs to finish the edge it stands on; 0 at a node. */
+export function edgeTimeLeft(state: VehicleSimulationState): number {
+  return state.currentEdgeId === null ? 0 : (state.edgeDuration ?? 0) - state.edgeElapsed;
 }
 
 function failure(

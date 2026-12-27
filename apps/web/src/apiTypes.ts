@@ -63,6 +63,7 @@ export interface ScenarioDto {
 export type VehiclePhase =
   | "idle_at_depot"
   | "traveling"
+  | "waiting"
   | "servicing"
   | "blocked"
   | "completed"

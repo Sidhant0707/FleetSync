@@ -84,6 +84,7 @@ export interface DashboardView {
 const PHASE_LABELS: Readonly<Record<string, string>> = {
   idle_at_depot: "Idle at depot",
   traveling: "Traveling",
+  waiting: "Waiting for time window",
   servicing: "Servicing",
   blocked: "Blocked",
   completed: "Completed",

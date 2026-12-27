@@ -3,6 +3,15 @@ import { checkFleetInvariants } from "./fleetInvariants.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute, RouteLeg, RouteLegKind } from "./routeExpansion.js";
 import { resolveRepairBoundary } from "./routeRepair.js";
+import {
+  projectRoute,
+  runSchedule,
+  TIME_TOLERANCE,
+  tripDeadline,
+  windowsOf,
+  type PlannedStep,
+  type TimeRules,
+} from "./schedule.js";
 import type { SequenceLimits, SequenceScore } from "./sequenceOptimizer.js";
 import { shortestPath } from "./shortestPath.js";
 import type {
@@ -43,6 +52,11 @@ import type { Order, RoadEdge, Vehicle } from "./types.js";
  * vehicle ID, then position. Only leg L changes (into two legs); every other
  * leg keeps its edges and arrival order; later legs are renumbered and their
  * sequence numbers move up by one. Deterministic, no wall clock.
+ *
+ * Time (M12, only with `time`): delta also counts the late minutes the order
+ * adds, its own and those of the stops after it, times the lateness weight. A
+ * position is infeasible if the vehicle would then miss its maximum route
+ * duration. Lateness alone never makes a position infeasible.
  */
 
 export interface InsertionInput {
@@ -56,6 +70,14 @@ export interface InsertionInput {
   readonly assignments: readonly OrderAssignment[];
   /** The unassigned order to insert. */
   readonly orderId: string;
+  /** Windows, lateness and the route limit (M12). Left out: ignored. */
+  readonly time?: TimeRules | undefined;
+  /**
+   * With `time`, for an order whose window opens later: skip a position (mode
+   * C) if it keeps the vehicle out more than this many minutes longer, waiting
+   * and weighted lateness included.
+   */
+  readonly maxExtraTime?: number | undefined;
 }
 
 export interface InsertionCandidate {
@@ -65,6 +87,8 @@ export interface InsertionCandidate {
   /** Position among the vehicle's modifiable legs: 0 = the boundary leg. */
   readonly position: number;
   readonly delta: number;
+  /** Only with `time`: the late minutes counted in `delta` (M12). */
+  readonly latenessAdded?: number;
 }
 
 export type InsertionPlan =
@@ -76,6 +100,7 @@ export type InsertionPlan =
       readonly legIndex: number;
       readonly position: number;
       readonly delta: number;
+      readonly latenessAdded?: number;
       readonly fromVersion: number;
       readonly toVersion: number;
       readonly route: ExpandedRoute;
@@ -115,6 +140,8 @@ export function planInsertion(input: InsertionInput): InsertionResult {
   }
 
   const assignedDemand = demandByVehicle(input);
+  const { time } = input;
+  const windows = windowsOf(time === undefined ? [] : input.orders);
 
   interface Best extends InsertionCandidate {
     readonly route: ExpandedRoute;
@@ -158,6 +185,7 @@ export function planInsertion(input: InsertionInput): InsertionResult {
       return leg.edgeIds.slice(from).some((id) => graph.getEdge(id).status === "closed");
     };
     const modifiable = route.legs.slice(b);
+    const timed = time === undefined ? null : timedRoute({ route, state, boundary: boundary.modifiableFrom, snapshot, graph, windows, time });
 
     for (const leg of modifiable) {
       // Every OTHER modifiable leg must be fully open.
@@ -172,11 +200,27 @@ export function planInsertion(input: InsertionInput): InsertionResult {
         continue;
       }
       const existing = leg.edgeIds.slice(kept).reduce((sum, id) => sum + estimate(graph.getEdge(id)), 0);
+      let delta = toOrder.distance + fromOrder.distance - existing;
+      let latenessAdded: number | null = null;
+      if (time !== undefined && timed !== null) {
+        const after = scheduleWith(timed, leg.legIndex - b, order, toOrder.distance, fromOrder.distance, time);
+        latenessAdded = after.lateness - timed.lateness;
+        delta += time.latenessWeight * latenessAdded;
+        const extraTime =
+          after.returnTime - timed.returnTime - time.serviceTimePerStop + time.latenessWeight * latenessAdded;
+        if (
+          after.returnTime > timed.deadline + TIME_TOLERANCE ||
+          (input.maxExtraTime !== undefined && extraTime > input.maxExtraTime + TIME_TOLERANCE)
+        ) {
+          continue;
+        }
+      }
       feasible.push({
         vehicleId,
         legIndex: leg.legIndex,
         position: leg.legIndex - b,
-        delta: toOrder.distance + fromOrder.distance - existing,
+        delta,
+        ...(latenessAdded === null ? {} : { latenessAdded }),
         route,
         state,
         s,
@@ -225,6 +269,7 @@ export function planInsertion(input: InsertionInput): InsertionResult {
     legIndex: best.legIndex,
     position: best.position,
     delta: best.delta,
+    ...(best.latenessAdded === undefined ? {} : { latenessAdded: best.latenessAdded }),
     fromVersion: best.route.version,
     toVersion: built.version,
     route: built,
@@ -233,10 +278,74 @@ export function planInsertion(input: InsertionInput): InsertionResult {
     expectedVehicleState: best.state,
     candidates: Object.freeze(
       feasible.map((c) =>
-        Object.freeze({ vehicleId: c.vehicleId, legIndex: c.legIndex, position: c.position, delta: c.delta }),
+        Object.freeze({
+          vehicleId: c.vehicleId,
+          legIndex: c.legIndex,
+          position: c.position,
+          delta: c.delta,
+          ...(c.latenessAdded === undefined ? {} : { latenessAdded: c.latenessAdded }),
+        }),
       ),
     ),
   });
+}
+
+/** The changeable rest of a route with its times (M12). */
+interface TimedRoute {
+  readonly startTime: number;
+  readonly steps: readonly PlannedStep[];
+  readonly returnTime: number;
+  readonly lateness: number;
+  readonly deadline: number;
+}
+
+function timedRoute(input: {
+  readonly route: ExpandedRoute;
+  readonly state: VehicleSimulationState;
+  readonly boundary: NonNullable<Parameters<typeof projectRoute>[0]["boundary"]>;
+  readonly snapshot: Pick<RouteProgressSnapshot, "simTime">;
+  readonly graph: RoadGraph;
+  readonly windows: ReturnType<typeof windowsOf>;
+  readonly time: TimeRules;
+}): TimedRoute | null {
+  const { time, snapshot, state } = input;
+  const projection = projectRoute({
+    ...input,
+    simTime: snapshot.simTime,
+    serviceTimePerStop: time.serviceTimePerStop,
+  });
+  if (projection === null || projection.decisionTime === null) {
+    return null; // cannot happen for a vehicle with a boundary
+  }
+  return {
+    startTime: projection.decisionTime,
+    steps: projection.stepsAfterDecision,
+    returnTime: projection.returnTime,
+    lateness: projection.latenessAfterDecision,
+    deadline: tripDeadline(state, snapshot.simTime, time),
+  };
+}
+
+/** The schedule of a route whose step `position` makes a detour to `order`. */
+function scheduleWith(
+  timed: TimedRoute,
+  position: number,
+  order: Order,
+  toOrder: number,
+  fromOrder: number,
+  time: TimeRules,
+): ReturnType<typeof runSchedule> {
+  const split = timed.steps[position] as PlannedStep;
+  return runSchedule(
+    timed.startTime,
+    [
+      ...timed.steps.slice(0, position),
+      { travel: toOrder, orderId: order.id, window: order.window },
+      { ...split, travel: fromOrder },
+      ...timed.steps.slice(position + 1),
+    ],
+    time.serviceTimePerStop,
+  );
 }
 
 /**
@@ -367,7 +476,9 @@ function compareIds(a: string, b: string): number {
  *   delta = cost of the new remaining tour (from the decision node)
  *         - cost of the current remaining route's actual edges at current
  *           weights (from the boundary position; closed edges at base weight)
- * which is the same quantity mode C prices. Ties by vehicle ID.
+ * which is the same quantity mode C prices, lateness included with `time`
+ * (M12). A plan that takes an order off to keep the route limit does not
+ * count either. Ties by vehicle ID.
  */
 export interface ModeBInput extends InsertionInput, SequenceLimits {}
 
@@ -378,6 +489,8 @@ export type ModeBPlan =
       readonly vehicleId: string;
       readonly routeId: string;
       readonly delta: number;
+      /** Only with `time`: the late minutes counted in `delta` (M12). */
+      readonly latenessAdded?: number;
       readonly fromVersion: number;
       readonly toVersion: number;
       readonly route: ExpandedRoute;
@@ -426,6 +539,7 @@ export function planInsertionModeB(input: ModeBInput): ModeBResult {
   interface Option {
     readonly vehicleId: string;
     readonly delta: number;
+    readonly latenessAdded: number | null;
     readonly plan: Extract<ReturnType<typeof planFallback>, { ok: true }>["plan"] & { kind: "replanned" };
   }
   const options: Option[] = [];
@@ -453,6 +567,7 @@ export function planInsertionModeB(input: ModeBInput): ModeBResult {
       vehicles: input.vehicles,
       vehicleId,
       heldOrderIds: [orderId],
+      time: input.time,
       ...(input.moves === undefined ? {} : { moves: input.moves }),
       ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
       ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),
@@ -465,6 +580,7 @@ export function planInsertionModeB(input: ModeBInput): ModeBResult {
       plan.kind !== "replanned" ||
       !plan.reinserted.includes(orderId) ||
       plan.dropped.length > 0 ||
+      (plan.outOfTime ?? []).length > 0 ||
       plan.removed.length > 0
     ) {
       continue;
@@ -479,7 +595,27 @@ export function planInsertionModeB(input: ModeBInput): ModeBResult {
       .slice(b)
       .flatMap((leg) => (leg.legIndex === b ? leg.edgeIds.slice(kept) : leg.edgeIds))
       .reduce((sum, id) => sum + estimate(graph.getEdge(id)), 0);
-    options.push({ vehicleId, delta: plan.score.cost - current, plan });
+    const { time } = input;
+    if (time === undefined) {
+      options.push({ vehicleId, delta: plan.score.cost - current, latenessAdded: null, plan });
+      continue;
+    }
+    const latenessBefore =
+      projectRoute({
+        route,
+        state,
+        boundary: boundary.boundary.modifiableFrom,
+        simTime: snapshot.simTime,
+        graph,
+        windows: windowsOf(input.orders),
+        serviceTimePerStop: time.serviceTimePerStop,
+      })?.latenessAfterDecision ?? 0;
+    options.push({
+      vehicleId,
+      delta: plan.score.cost - (current + time.latenessWeight * latenessBefore),
+      latenessAdded: (plan.score.lateness ?? 0) - latenessBefore,
+      plan,
+    });
   }
 
   options.sort((x, y) => x.delta - y.delta || compareIds(x.vehicleId, y.vehicleId));
@@ -496,6 +632,7 @@ export function planInsertionModeB(input: ModeBInput): ModeBResult {
       vehicleId: best.vehicleId,
       routeId: p.routeId,
       delta: best.delta,
+      ...(best.latenessAdded === null ? {} : { latenessAdded: best.latenessAdded }),
       fromVersion: p.fromVersion,
       toVersion: p.toVersion,
       route: p.route,

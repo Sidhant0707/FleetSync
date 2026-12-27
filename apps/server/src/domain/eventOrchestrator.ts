@@ -1,6 +1,12 @@
 import { planCancellationRepair } from "./cancellationRepair.js";
-import { planDispatch } from "./dispatchPlanner.js";
-import { planFallback } from "./fallbackPlanner.js";
+import {
+  latestUsefulDeparture,
+  planDispatch,
+  separateTripCost,
+  travelCosts,
+  vehiclesAtDepot,
+} from "./dispatchPlanner.js";
+import { missesLimit, planFallback } from "./fallbackPlanner.js";
 import {
   checkFleetInvariants,
   type FleetInvariantReport,
@@ -12,13 +18,26 @@ import {
   OperationalEventProcessor,
   type OperationalEventProcessingResult,
 } from "./operationalEventProcessor.js";
+import { planRepairWait } from "./repairWait.js";
 import { planReturn } from "./returnPlanner.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import {
   planRouteRepairs,
+  resolveRepairBoundary,
   type UnchangedReason,
 } from "./routeRepair.js";
+import {
+  DEFAULT_LATENESS_WEIGHT,
+  DEFAULT_MAX_ROUTE_DURATION,
+  projectRoute,
+  TIME_TOLERANCE,
+  tripDeadline,
+  windowsOf,
+  type TimeRules,
+} from "./schedule.js";
+import { shortestPath } from "./shortestPath.js";
 import type {
+  RouteProgressSnapshot,
   OrderAssignmentFailureReason,
   RouteReplacementFailureReason,
   SimulationEngine,
@@ -28,7 +47,7 @@ import type {
   VehicleReturnFailureReason,
 } from "./simulation.js";
 import type { SimulationEvent } from "./simulationEvents.js";
-import type { Order, Vehicle } from "./types.js";
+import type { Order, SoftTimeWindow, Vehicle } from "./types.js";
 
 /**
  * Operational events with localized route repair (Phase 3, M4.2).
@@ -129,6 +148,29 @@ import type { Order, Vehicle } from "./types.js";
  * later applied event. A vehicle that broke down at the depot is simply
  * available there again. This does not depend on any policy.
  *
+ * Time windows (M12): lateness is part of the cost of every plan (planning
+ * cost = travel + latenessWeight x late minutes). Four things follow here:
+ *   - After a road event, a vehicle whose road was hit and that would now be
+ *     late is re-sequenced if this lowers its cost. Others are left alone.
+ *   - Pool orders with a window go first, the earliest end first.
+ *   - An order whose window opens later goes to a vehicle on the road only if
+ *     that keeps it out no longer than a trip of its own would take. Otherwise
+ *     it waits in the pool until a vehicle leaving the depot would arrive as
+ *     the window opens. advanceTo (and handle, on its way to an event) stops at
+ *     that instant and runs the insertion pass. This needs a vehicle that may
+ *     leave the depot; without such a policy the order is offered at once.
+ *   - An insertion that causes lateness is compared with a separate trip from
+ *     the depot, and the cheaper one is taken.
+ *
+ * Route limit (M12, maxRouteDuration): every planner keeps it. A vehicle that
+ * would miss it because of an event is re-planned; the orders it cannot serve
+ * in time go to the pool under every policy, because they are not unreachable.
+ *
+ * Expected repair (M12): a vehicle_broken_down with expectedRepairDuration lets
+ * planRepairWait decide which of the orders wait for the vehicle. They stay in
+ * the pool but are reserved: nobody else is offered them until the vehicle is
+ * back, or until the expected time has passed.
+ *
  * PRODUCT_POLICIES is the configuration meant for real use; the defaults are
  * the earlier behaviour, which the older benchmark rows were measured with.
  *
@@ -164,17 +206,29 @@ export interface OperationalEventOrchestratorOptions {
    * then runs until `close` is called.
    */
   readonly homeVehicles?: HomeVehiclePolicy;
+  /**
+   * Whether planning looks at time windows (M12). "plan" (default), or
+   * "ignore": vehicles still wait at a stop until its window opens, but no
+   * decision takes windows into account. A reference for the evaluation.
+   */
+  readonly timeWindows?: TimeWindowPolicy;
+  /** Minutes of travel that one late minute is worth (M12). Default 2. */
+  readonly latenessWeight?: number;
+  /** Longest time from departure to return, in minutes (M12). Default: no limit. */
+  readonly maxRouteDuration?: number;
 }
 
 export type UnreachablePolicy = "keep_with_vehicle" | "reassign";
 export type ReserveVehiclePolicy = "hold" | "dispatch";
 export type HomeVehiclePolicy = "stay" | "next_trip";
+export type TimeWindowPolicy = "plan" | "ignore";
 
-/** The policies FleetSync is meant to run with (M10, next trips M11). */
+/** The policies FleetSync is meant to run with (M10, next trips M11, limit M12). */
 export const PRODUCT_POLICIES = Object.freeze({
   unreachablePolicy: "reassign",
   reserveVehicles: "dispatch",
   homeVehicles: "next_trip",
+  maxRouteDuration: DEFAULT_MAX_ROUTE_DURATION,
 } as const);
 
 /**
@@ -285,6 +339,8 @@ export type FallbackOutcome =
       readonly dropped: readonly string[];
       /** Pool orders put back on the route by this re-plan. */
       readonly reinserted: readonly string[];
+      /** Orders given back to keep the route limit; absent if none (M12). */
+      readonly outOfTime?: readonly string[];
       readonly evaluations: number;
       readonly limitReached: boolean;
     }
@@ -351,6 +407,16 @@ export type CancellationOutcome =
       readonly detail: string;
     };
 
+/** What was decided about the orders of a vehicle that is expected back (M12). */
+export interface RepairWaitOutcome {
+  readonly expectedAtSimTime: number;
+  /** Reserved for the vehicle until then, in the order it should serve them. */
+  readonly waitingOrders: readonly string[];
+  /** Estimated planning cost of both choices. */
+  readonly costIfWaiting: number;
+  readonly costIfSpread: number;
+}
+
 export type BreakdownOutcome =
   | {
       readonly vehicleId: string;
@@ -363,6 +429,8 @@ export type BreakdownOutcome =
       readonly nodeId: string | null;
       /** Orders it had not served, now in the unassigned pool; sorted. */
       readonly releasedOrders: readonly string[];
+      /** Only if the event said how long the repair takes (M12). */
+      readonly repairWait?: RepairWaitOutcome;
     }
   | {
       readonly vehicleId: string;
@@ -532,10 +600,11 @@ export interface OrchestratedEventResult {
   /** Null unless the event was applied. */
   readonly repair: RepairReport | null;
   /**
-   * What happened on the way to this event, before it was applied (M11):
-   * orders that left with a vehicle on its next trip (`dispatched`), and
-   * UNREACHABLE ones a vehicle gave back at the depot (`released`). Always
-   * empty with homeVehicles "stay".
+   * What happened on the way to this event, before it was applied: orders that
+   * left with a vehicle on its next trip (`dispatched`), UNREACHABLE ones a
+   * vehicle gave back at the depot (`released`, M11), and orders placed because
+   * their window came up or a reservation ended (M12). Always empty with
+   * homeVehicles "stay" and without windows and expected repairs.
    */
   readonly departures: readonly AssignmentOutcome[];
   /**
@@ -565,6 +634,17 @@ export class OperationalEventOrchestrator {
   readonly #policy: UnreachablePolicy;
   readonly #reserve: ReserveVehiclePolicy;
   readonly #home: HomeVehiclePolicy;
+  /** For planning; undefined when time plays no role (M12). */
+  readonly #time: TimeRules | undefined;
+  readonly #planWindows: boolean;
+  /** Pool orders that wait for a vehicle under repair: orderId -> vehicleId (M12). */
+  readonly #reserved = new Map<string, string>();
+  /** When those vehicles are expected back (M12). */
+  readonly #expectedBack = new Map<string, number>();
+  /** When the pool was last offered to the vehicles (M12). */
+  #lastPassAt: number;
+  /** `close` was called, but something may still happen by itself (M12). */
+  #closing = false;
   /** Repaired (M11), but still where they broke down: no open way home. */
   readonly #awaitingReturn = new Set<string>();
   /** Collected during the current call, see OrchestratedEventResult. */
@@ -591,6 +671,24 @@ export class OperationalEventOrchestrator {
     this.#policy = options.unreachablePolicy ?? "keep_with_vehicle";
     this.#reserve = options.reserveVehicles ?? "hold";
     this.#home = options.homeVehicles ?? "stay";
+    this.#planWindows = (options.timeWindows ?? "plan") === "plan";
+    const maxRouteDuration = options.maxRouteDuration ?? Number.POSITIVE_INFINITY;
+    const latenessWeight = options.latenessWeight ?? DEFAULT_LATENESS_WEIGHT;
+    if (!(maxRouteDuration > 0)) {
+      throw new Error(`Invalid maximum route duration: ${String(maxRouteDuration)}; expected a number above 0`);
+    }
+    if (!Number.isFinite(latenessWeight) || latenessWeight < 0) {
+      throw new Error(`Invalid lateness weight: ${String(latenessWeight)}; expected a non-negative finite number`);
+    }
+    this.#time =
+      this.#planWindows || Number.isFinite(maxRouteDuration)
+        ? Object.freeze({
+            serviceTimePerStop: options.engine.serviceTimePerStop,
+            maxRouteDuration,
+            latenessWeight,
+          })
+        : undefined;
+    this.#lastPassAt = options.engine.getState().simTime;
     if (this.#home === "next_trip") {
       this.#engine.keepOpen();
     }
@@ -622,7 +720,7 @@ export class OperationalEventOrchestrator {
    */
   getOrders(): readonly Order[] {
     return withDerivedStatuses({
-      orders: this.#processor.getOrders(),
+      orders: this.#planningOrders(),
       snapshot: this.#engine.getRouteProgressSnapshot(),
       heldOrders: this.#held,
     });
@@ -646,8 +744,9 @@ export class OperationalEventOrchestrator {
   /**
    * Advances the simulation (M11). Use this instead of the engine's advanceTo
    * with homeVehicles "next_trip": while orders wait, every vehicle that gets
-   * home on the way is offered them and leaves again at that instant. With
-   * "stay" it is exactly the engine's advanceTo.
+   * home on the way is offered them and leaves again at that instant. It also
+   * places orders whose window comes up on the way, or whose reservation ends
+   * (M12). Otherwise it is exactly the engine's advanceTo.
    */
   advanceTo(targetTime: number): OrchestratedAdvanceResult {
     const simulationEvents = this.#advance(targetTime);
@@ -660,10 +759,17 @@ export class OperationalEventOrchestrator {
 
   /**
    * No further events will come (M11): the simulation ends as soon as nobody
-   * is on the road. Vehicles that get home until then may still leave again.
+   * is on the road. Vehicles that get home until then may still leave again,
+   * and orders that wait for their window or for a repair are still served: the
+   * simulation stays open until the last of them has had its turn (M12).
    */
   close(): readonly SimulationEvent[] {
-    return this.#engine.close();
+    this.#closing = true;
+    return this.#closeWhenDone();
+  }
+
+  #closeWhenDone(): readonly SimulationEvent[] {
+    return this.#closing && this.#nextWakeUp() === Number.POSITIVE_INFINITY ? this.#engine.close() : [];
   }
 
   handle(event: OperationalEvent): OrchestratedEventResult {
@@ -674,7 +780,7 @@ export class OperationalEventOrchestrator {
     }
 
     if (event.type === "order_created") {
-      return this.#result(processing, this.#handleNewOrder(event.orderId));
+      return this.#result(processing, this.#handleNewOrder(event.orderId, event.window));
     }
 
     if (event.type === "order_cancelled") {
@@ -682,7 +788,10 @@ export class OperationalEventOrchestrator {
     }
 
     if (event.type === "vehicle_broken_down") {
-      return this.#result(processing, this.#handleBreakdown(event.vehicleId));
+      return this.#result(
+        processing,
+        this.#handleBreakdown(event.vehicleId, processing.snapshot, event.expectedRepairDuration),
+      );
     }
 
     if (event.type === "vehicle_available") {
@@ -705,7 +814,7 @@ export class OperationalEventOrchestrator {
         identification.kind === "order_created"
           ? []
           : identification.affectedRoutes,
-      orders: this.#processor.getOrders(),
+      orders: this.#planningOrders(),
       vehicles: this.#vehicles,
       ...(event.type === "road_reopened"
         ? { reopenedEdgeId: event.edgeId }
@@ -821,10 +930,64 @@ export class OperationalEventOrchestrator {
     });
   }
 
+  /** The orders as the planners see them. */
+  #planningOrders(): readonly Order[] {
+    const orders = this.#processor.getOrders();
+    return this.#planWindows || orders.every((o) => o.window === undefined)
+      ? orders
+      : orders.map(({ window: _ignored, ...order }) => order);
+  }
+
+  /** The rest of every route on the road with its times, after what was planned so far (M12). */
+  #projections(time: TimeRules): readonly {
+    readonly vehicleId: string;
+    readonly late: boolean;
+    readonly tooLong: boolean;
+  }[] {
+    const snapshot = this.#engine.getRouteProgressSnapshot();
+    const windows = windowsOf(this.#planningOrders());
+    return snapshot.routes.flatMap((route) => {
+      const state = snapshot.vehicleStates.find((s) => s.vehicleId === route.vehicleId);
+      const resolved = state === undefined ? null : resolveRepairBoundary(route, state, this.#graph);
+      if (state === undefined || resolved?.ok !== true || resolved.boundary === null) {
+        return [];
+      }
+      const { modifiableFrom, decisionNodeId } = resolved.boundary;
+      const projection = projectRoute({
+        route,
+        state,
+        boundary: modifiableFrom,
+        simTime: snapshot.simTime,
+        graph: this.#graph,
+        windows,
+        serviceTimePerStop: time.serviceTimePerStop,
+      });
+      if (projection === null || projection.decisionTime === null) {
+        return [];
+      }
+      const home = shortestPath(this.#graph, decisionNodeId, route.depotNodeId);
+      return [
+        {
+          vehicleId: route.vehicleId,
+          late: projection.latenessAfterDecision > TIME_TOLERANCE,
+          tooLong:
+            home.reachable &&
+            missesLimit(
+              projection,
+              projection.decisionTime + home.distance,
+              tripDeadline(state, snapshot.simTime, time),
+            ),
+        },
+      ];
+    });
+  }
+
   /**
    * Mode B for the vehicles that need it: localized repair failed, or (after
-   * a reopening) the vehicle holds UNREACHABLE orders. Runs on a fresh
-   * snapshot, after the M4 commits, in vehicleId order.
+   * a reopening) the vehicle holds UNREACHABLE orders. Since M12 also: its
+   * route would take longer than allowed, or its road was hit by this event and
+   * it would be late. Runs on a fresh snapshot, after the M4 commits, in
+   * vehicleId order.
    */
   #runFallbacks(
     outcomes: readonly VehicleRepairOutcome[],
@@ -843,6 +1006,24 @@ export class OperationalEventOrchestrator {
         candidates.add(vehicleId);
       }
     }
+    const time = this.#time;
+    const hit = new Set(
+      outcomes
+        .filter(
+          (o) =>
+            o.kind === "repaired" ||
+            o.kind === "resumed" ||
+            (o.kind === "unchanged" && o.reason === "NO_CHEAPER_PATH"),
+        )
+        .map((o) => o.vehicleId),
+    );
+    if (time !== undefined) {
+      for (const projection of this.#projections(time)) {
+        if (projection.tooLong || (projection.late && hit.has(projection.vehicleId))) {
+          candidates.add(projection.vehicleId);
+        }
+      }
+    }
 
     const results: FallbackOutcome[] = [];
     for (const vehicleId of [...candidates].sort()) {
@@ -856,11 +1037,13 @@ export class OperationalEventOrchestrator {
       const planned = planFallback({
         snapshot,
         graph: this.#graph,
-        orders: this.#processor.getOrders(),
+        orders: this.#planningOrders(),
         vehicles: this.#vehicles,
         vehicleId,
         heldOrderIds,
         excludedOrderIds: this.#cancelledOrderIds(),
+        time,
+        reduceLateness: hit.has(vehicleId),
       });
 
       if (!planned.ok) {
@@ -876,6 +1059,8 @@ export class OperationalEventOrchestrator {
 
       const plan = planned.plan;
       if (plan.kind === "unchanged") {
+        // Held orders it can reach again, but not in time, are not UNREACHABLE.
+        this.#releaseHeld(plan.outOfTime ?? [], vehicleId, assignments);
         continue;
       }
       if (plan.kind === "failed") {
@@ -916,6 +1101,8 @@ export class OperationalEventOrchestrator {
       }
       simulationEvents.push(...committed.events);
       this.#releaseDropped(plan.dropped, vehicleId, assignments);
+      const outOfTime = plan.outOfTime ?? [];
+      this.#giveBack(outOfTime, vehicleId, assignments);
       results.push({
         vehicleId,
         routeId,
@@ -925,6 +1112,7 @@ export class OperationalEventOrchestrator {
         sequence: plan.sequence,
         dropped: plan.dropped,
         reinserted: plan.reinserted,
+        ...(outOfTime.length === 0 ? {} : { outOfTime }),
         evaluations: plan.evaluations,
         limitReached: plan.limitReached,
       });
@@ -948,11 +1136,12 @@ export class OperationalEventOrchestrator {
     const planned = planCancellationRepair({
       snapshot,
       graph: this.#graph,
-      orders: this.#processor.getOrders(),
+      orders: this.#planningOrders(),
       vehicles: this.#vehicles,
       orderId,
       cancelledOrderIds: this.#cancelledOrderIds(),
       heldOrders: this.#held,
+      time: this.#time,
     });
 
     let cancellation: CancellationOutcome;
@@ -971,6 +1160,7 @@ export class OperationalEventOrchestrator {
           if (result === null || result.ok) {
             this.#held.delete(orderId);
             this.#unassigned.delete(orderId);
+            this.#reserved.delete(orderId);
             cancellation = { orderId, kind: "off_route", removedFromPool: wasHeld };
           } else {
             cancellation = { orderId, kind: "failed", reason: result.reason, detail: result.detail };
@@ -1023,6 +1213,7 @@ export class OperationalEventOrchestrator {
               this.#held.set(id, f.vehicleId); // T1 drop
             }
             this.#releaseDropped(f.dropped, f.vehicleId, assignments);
+            this.#giveBack(f.outOfTime ?? [], f.vehicleId, assignments);
             cancellation = {
               orderId,
               vehicleId: plan.vehicleId,
@@ -1045,6 +1236,7 @@ export class OperationalEventOrchestrator {
 
         case "skip": {
           const skipped = this.#engine.cancelStopService(plan.request);
+          simulationEvents.push(...(skipped.ok ? (skipped.events ?? []) : []));
           cancellation = skipped.ok
             ? {
                 orderId,
@@ -1079,11 +1271,11 @@ export class OperationalEventOrchestrator {
    * M10: registers the order with the engine, adds it to the unassigned pool
    * and runs the insertion pass.
    */
-  #handleNewOrder(orderId: string): RepairReport {
+  #handleNewOrder(orderId: string, window: SoftTimeWindow | undefined): RepairReport {
     const simulationEvents: SimulationEvent[] = [];
     const assignments: AssignmentOutcome[] = [];
 
-    const registered = this.#engine.registerOrder(orderId);
+    const registered = this.#engine.registerOrder(orderId, window);
     if (registered.ok) {
       this.#unassigned.add(orderId);
       this.#insertionPass(simulationEvents, assignments);
@@ -1106,12 +1298,27 @@ export class OperationalEventOrchestrator {
 
   /**
    * M9: stops the vehicle in the engine and moves every order it had not
-   * served to the unassigned pool, then runs the insertion pass.
+   * served to the unassigned pool, then runs the insertion pass. If the repair
+   * time is known, some of the orders may be reserved for the vehicle (M12).
    */
-  #handleBreakdown(vehicleId: string): RepairReport {
+  #handleBreakdown(
+    vehicleId: string,
+    before: RouteProgressSnapshot,
+    expectedRepairDuration: number | undefined,
+  ): RepairReport {
     const simulationEvents: SimulationEvent[] = [];
     const assignments: AssignmentOutcome[] = [];
-    const breakdown = this.#stopVehicle(vehicleId, simulationEvents, assignments);
+    let breakdown = this.#stopVehicle(vehicleId, simulationEvents, assignments);
+    if (breakdown.kind === "stopped" && expectedRepairDuration !== undefined && this.#time !== undefined) {
+      const repairWait = this.#reserveForRepair(
+        vehicleId,
+        breakdown.releasedOrders,
+        before,
+        before.simTime + expectedRepairDuration,
+        this.#time,
+      );
+      breakdown = repairWait === null ? breakdown : { ...breakdown, repairWait };
+    }
     this.#insertionPass(simulationEvents, assignments);
 
     return {
@@ -1123,6 +1330,58 @@ export class OperationalEventOrchestrator {
       invariants: this.#checkInvariants(),
       simulationEvents: Object.freeze(simulationEvents),
     };
+  }
+
+  /**
+   * M12: which orders of a broken-down vehicle wait for its repair. They stay
+   * in the pool, but are reserved for it until it is expected back.
+   */
+  #reserveForRepair(
+    vehicleId: string,
+    orderIds: readonly string[],
+    before: RouteProgressSnapshot,
+    expectedAt: number,
+    time: TimeRules,
+  ): RepairWaitOutcome | null {
+    const decision = planRepairWait({
+      before,
+      snapshot: this.#engine.getRouteProgressSnapshot(),
+      graph: this.#graph,
+      depotNodeId: this.#engine.getState().depotNodeId,
+      orders: this.#planningOrders(),
+      vehicles: this.getVehicles(),
+      assignments: this.#engine.getOrderAssignments(),
+      vehicleId,
+      orderIds,
+      expectedAt,
+      time,
+      candidates: this.#depotCandidates(),
+    });
+    if (decision === null) {
+      return null;
+    }
+    for (const orderId of decision.waiting) {
+      this.#reserved.set(orderId, vehicleId);
+    }
+    if (decision.waiting.length > 0) {
+      this.#expectedBack.set(vehicleId, expectedAt);
+    }
+    return Object.freeze({
+      expectedAtSimTime: expectedAt,
+      waitingOrders: decision.waiting,
+      costIfWaiting: decision.costIfWaiting,
+      costIfSpread: decision.costIfSpread,
+    });
+  }
+
+  /** Ends the reservations for a vehicle and returns the orders, in route order. */
+  #endReservation(vehicleId: string): readonly string[] {
+    this.#expectedBack.delete(vehicleId);
+    const orderIds = [...this.#reserved].filter(([, v]) => v === vehicleId).map(([orderId]) => orderId);
+    for (const orderId of orderIds) {
+      this.#reserved.delete(orderId);
+    }
+    return orderIds;
   }
 
   /**
@@ -1167,30 +1426,122 @@ export class OperationalEventOrchestrator {
   }
 
   /**
-   * M11: advances the engine. While orders wait and home vehicles may leave
-   * again, it stops at every return to the depot and sends vehicles out before
-   * time goes on. Nothing else can change on the way: the pool only grows when
+   * Advances the engine. While orders wait and home vehicles may leave again,
+   * it stops at every return to the depot and sends vehicles out before time
+   * goes on (M11). It also stops when the pool has to be looked at again (M12,
+   * #nextWakeUp). Nothing else can change on the way: the pool only grows when
    * an event is applied, and a vehicle on the road that could not take an order
    * then cannot take it later without an event either.
+   *
+   * What is due exactly at the target is left for the next call, so that an
+   * event at the same instant comes first: a vehicle that is back on time still
+   * finds its orders.
    */
   #advance(targetTime: number): readonly SimulationEvent[] {
     const events: SimulationEvent[] = [];
-    while (this.#home === "next_trip" && this.#unassigned.size > 0) {
+    for (;;) {
       const before = this.#engine.getState();
       if (before.status !== "running" || before.simTime >= targetTime) {
         break;
       }
-      const passed = this.#engine.advanceTo(targetTime, { stopWhenVehicleReturns: true });
-      events.push(...passed);
-      if (!passed.some((event) => event.type === "vehicle.route_completed")) {
-        break; // the target was reached, or nothing moves any more
+      const wakeUp = this.#nextWakeUp();
+      if (wakeUp <= before.simTime) {
+        for (const [vehicleId, expectedAt] of [...this.#expectedBack]) {
+          if (expectedAt <= before.simTime) {
+            this.#endReservation(vehicleId);
+          }
+        }
+        this.#insertionPass(events, this.#departures, false);
+        continue;
       }
-      this.#releaseHeldAtDepot(this.#departures);
-      this.#dispatchPass([...this.#unassigned].sort(compareIds), events, this.#departures);
-      events.push(...this.#engine.completeIfIdle());
+      const until = Math.min(targetTime, wakeUp);
+      const nextTrips = this.#home === "next_trip" && this.#unassigned.size > this.#reserved.size;
+      const passed = this.#engine.advanceTo(until, { stopWhenVehicleReturns: nextTrips });
+      events.push(...passed);
+      if (nextTrips && passed.some((event) => event.type === "vehicle.route_completed")) {
+        this.#releaseHeldAtDepot(this.#departures);
+        this.#reportWaiting(
+          this.#dispatchPass(this.#dueOrders().due, events, this.#departures),
+          this.#departures,
+        );
+        // An order that came up at this very instant may have left just now.
+        events.push(...this.#engine.completeIfIdle(), ...this.#closeWhenDone());
+      } else if (this.#engine.getState().simTime < until) {
+        break; // nothing moves any more
+      }
     }
     events.push(...this.#engine.advanceTo(Math.max(targetTime, this.#engine.getState().simTime)));
     return Object.freeze(events);
+  }
+
+  /**
+   * The next instant at which the pool has to be offered again although nothing
+   * happened (M12): a reservation ends, or a vehicle leaving the depot now would
+   * be at an order just as its window opens. Infinite if there is none.
+   */
+  #nextWakeUp(): number {
+    let next = Number.POSITIVE_INFINITY;
+    for (const expectedAt of this.#expectedBack.values()) {
+      next = Math.min(next, expectedAt);
+    }
+    for (const { departure } of this.#usefulDepartures()) {
+      if (departure > this.#lastPassAt) {
+        next = Math.min(next, departure);
+      }
+    }
+    return next;
+  }
+
+  /** For every free pool order with a window: when a vehicle should leave the depot. */
+  #usefulDepartures(): readonly { readonly orderId: string; readonly departure: number }[] {
+    if (this.#time === undefined || !this.#mayLeaveDepot()) {
+      return [];
+    }
+    const { depotNodeId } = this.#engine.getState();
+    return this.#planningOrders()
+      .filter((o) => o.window !== undefined && this.#unassigned.has(o.id) && !this.#reserved.has(o.id))
+      .map((o) => {
+        const path = shortestPath(this.#graph, depotNodeId, o.nodeId);
+        const travel = path.reachable ? path.distance : Number.POSITIVE_INFINITY;
+        return { orderId: o.id, departure: latestUsefulDeparture(o, travel) };
+      });
+  }
+
+  /**
+   * The free pool orders in the order in which they are offered: those with a
+   * window first, the earliest end first, then by ID. `later`: their window
+   * opens so late that a vehicle leaving the depot now would have to wait.
+   */
+  #dueOrders(): { readonly due: readonly string[]; readonly later: ReadonlySet<string> } {
+    const { simTime } = this.#engine.getState();
+    const later = new Set(
+      this.#usefulDepartures()
+        .filter((d) => d.departure > simTime)
+        .map((d) => d.orderId),
+    );
+    return { due: this.#poolOrder().filter((id) => !later.has(id)), later };
+  }
+
+  #poolOrder(): readonly string[] {
+    const windows = windowsOf(this.#planningOrders());
+    const end = (orderId: string): number => windows.get(orderId)?.latest ?? Number.POSITIVE_INFINITY;
+    return [...this.#unassigned]
+      .filter((orderId) => !this.#reserved.has(orderId))
+      .sort((a, b) => (end(a) === end(b) ? compareIds(a, b) : end(a) - end(b)));
+  }
+
+  #mayLeaveDepot(): boolean {
+    return this.#reserve === "dispatch" || this.#home === "next_trip";
+  }
+
+  #depotCandidates(): { readonly parked: boolean; readonly home: boolean } {
+    return { parked: this.#reserve === "dispatch", home: this.#home === "next_trip" };
+  }
+
+  #reportWaiting(orderIds: readonly string[], assignments: AssignmentOutcome[]): void {
+    for (const orderId of orderIds) {
+      assignments.push({ orderId, kind: "still_unassigned" });
+    }
   }
 
   /** What left between events; orders that still wait are not news. */
@@ -1301,6 +1652,17 @@ export class OperationalEventOrchestrator {
       : { orderId, kind: "failed", reason: skipped.reason, detail: `${detail}; ${skipped.detail}` };
   }
 
+  /**
+   * M12: orders just taken off the route of `vehicleId` because it cannot serve
+   * them in time. They can be reached, so they never stay with the vehicle.
+   */
+  #giveBack(orderIds: readonly string[], vehicleId: string, assignments: AssignmentOutcome[]): void {
+    for (const orderId of orderIds) {
+      this.#held.set(orderId, vehicleId); // T1 drop, then T2 at once
+    }
+    this.#releaseHeld(orderIds, vehicleId, assignments);
+  }
+
   /** T2 release for orders just dropped by `vehicleId` (policy "reassign" only). */
   #releaseDropped(
     dropped: readonly string[],
@@ -1351,130 +1713,223 @@ export class OperationalEventOrchestrator {
   }
 
   /**
-   * T3 for every pool order (ascending ID), each planned on a fresh snapshot
+   * T3 for every free pool order (#poolOrder), each planned on a fresh snapshot
    * after the previous one was committed: mode C, else mode B. A refused
    * commit leaves the order in the pool. What no vehicle on the road can take
    * is offered to repaired vehicles (M11), then to the vehicles at the depot,
-   * if the policies allow it (M10, M11).
+   * if the policies allow it (M10, M11). An order that would be late on the road
+   * goes to the depot too if a trip of its own is cheaper; if nobody leaves for
+   * it after all, it is inserted as it is (M12). `withReturns` is false when
+   * only time has passed: no road has opened for a vehicle that cannot get home.
    */
-  #insertionPass(simulationEvents: SimulationEvent[], assignments: AssignmentOutcome[]): void {
+  #insertionPass(
+    simulationEvents: SimulationEvent[],
+    assignments: AssignmentOutcome[],
+    withReturns = true,
+  ): void {
+    if (this.#time !== undefined && Number.isFinite(this.#time.maxRouteDuration)) {
+      this.#runFallbacks([], false, simulationEvents, assignments);
+    }
     if (this.#home === "next_trip") {
       this.#releaseHeldAtDepot(assignments);
     }
-    const mayLeave = this.#reserve === "dispatch" || this.#home === "next_trip";
-    const later = mayLeave || this.#awaitingReturn.size > 0;
-    let waiting: readonly string[] = [];
-    for (const orderId of [...this.#unassigned].sort(compareIds)) {
-      const input = {
-        snapshot: this.#engine.getRouteProgressSnapshot(),
-        graph: this.#graph,
-        orders: this.#processor.getOrders(),
-        vehicles: this.#vehicles,
-        assignments: this.#engine.getOrderAssignments(),
-        orderId,
-      };
-      const c = planInsertion(input);
-      if (!c.ok) {
-        assignments.push({ orderId, kind: "insert_failed", reason: c.reason, detail: c.detail });
-        continue;
-      }
-      let plan:
-        | { mode: "C" | "B"; vehicleId: string; routeId: string; fromVersion: number; toVersion: number; delta: number;
-            expectedSimTime: number; expectedRoute: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["expectedRoute"];
-            expectedVehicleState: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["expectedVehicleState"];
-            route: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["newRoute"] }
-        | null = null;
-      if (c.plan.kind === "inserted") {
-        plan = { ...c.plan, mode: "C" };
-      } else {
-        const b = planInsertionModeB(input);
-        if (!b.ok) {
-          assignments.push({ orderId, kind: "insert_failed", reason: b.reason, detail: b.detail });
-          continue;
-        }
-        if (b.plan.kind === "replanned") {
-          plan = { ...b.plan, mode: "B" };
-        }
-      }
-      if (plan === null) {
-        if (later) {
-          waiting = [...waiting, orderId];
-        } else {
-          assignments.push({ orderId, kind: "still_unassigned" });
-        }
-        continue;
-      }
-      const committed = this.#engine.replaceCommittedPlan({
-        vehicleId: plan.vehicleId,
-        expectedSimTime: plan.expectedSimTime,
-        expectedRoute: plan.expectedRoute,
-        expectedVehicleState: plan.expectedVehicleState,
-        newRoute: plan.route,
-      });
-      if (!committed.ok) {
-        assignments.push({ orderId, kind: "insert_failed", reason: committed.reason, detail: committed.detail });
-        continue;
-      }
-      this.#unassigned.delete(orderId);
-      simulationEvents.push(...committed.events);
-      assignments.push({
-        orderId,
-        kind: "inserted",
-        mode: plan.mode,
-        vehicleId: plan.vehicleId,
-        routeId: plan.routeId,
-        fromVersion: plan.fromVersion,
-        toVersion: plan.toVersion,
-        delta: plan.delta,
-      });
+    const { later } = this.#dueOrders();
+    this.#lastPassAt = this.#engine.getState().simTime;
+
+    const nobodyElse = !this.#mayLeaveDepot() && !(withReturns && this.#awaitingReturn.size > 0);
+    let waiting: string[] = [];
+    const deferred: string[] = [];
+    const offer = (orderId: string): void => {
+      const placed = this.#insert(orderId, later.has(orderId), true, simulationEvents, assignments);
+      if (placed === "cheaper_from_depot") deferred.push(orderId);
+      if (placed === "no" && !nobodyElse) waiting.push(orderId);
+      if (placed === "not_yet" || (placed === "no" && nobodyElse)) this.#reportWaiting([orderId], assignments);
+    };
+    for (const orderId of this.#poolOrder()) {
+      offer(orderId);
     }
-    for (const vehicleId of [...this.#awaitingReturn].sort(compareIds)) {
-      waiting = this.#returnVehicle(vehicleId, waiting, simulationEvents, assignments);
+
+    for (const vehicleId of withReturns ? [...this.#awaitingReturn].sort(compareIds) : []) {
+      const reserved = this.#endReservation(vehicleId);
+      const offered = this.#poolOrder().filter((id) => waiting.includes(id) || deferred.includes(id));
+      const taken = this.#returnVehicle(vehicleId, offered, reserved, simulationEvents, assignments);
+      waiting = waiting.filter((orderId) => !taken.has(orderId));
+      for (const orderId of [...deferred].filter((id) => taken.has(id))) {
+        deferred.splice(deferred.indexOf(orderId), 1);
+      }
+      // Orders that waited for this vehicle in vain are ordinary ones now.
+      for (const orderId of reserved.filter((id) => !taken.has(id))) {
+        offer(orderId);
+      }
     }
-    if (mayLeave) {
-      this.#dispatchPass(waiting, simulationEvents, assignments);
-    } else if (later) {
-      for (const orderId of waiting) {
-        assignments.push({ orderId, kind: "still_unassigned" });
+
+    if (this.#mayLeaveDepot()) {
+      const offered = this.#poolOrder().filter((id) => waiting.includes(id) || deferred.includes(id));
+      waiting = [...this.#dispatchPass(offered, simulationEvents, assignments)];
+    }
+    for (const orderId of waiting) {
+      const placed = deferred.includes(orderId)
+        ? this.#insert(orderId, false, false, simulationEvents, assignments)
+        : "no";
+      if (placed === "no") {
+        this.#reportWaiting([orderId], assignments);
       }
     }
     // Breakdowns and dispatches leave this to the end of the pass: only now is
     // it known whether any vehicle is still on the road (M10).
-    simulationEvents.push(...this.#engine.completeIfIdle());
+    simulationEvents.push(...this.#engine.completeIfIdle(), ...this.#closeWhenDone());
+  }
+
+  /**
+   * T3 for one pool order. Besides "yes" and "no": "failed" (reported), and
+   * with windows (M12) "not_yet" (no vehicle on the road should take it before
+   * its window comes up) and, if `mayDefer`, "cheaper_from_depot".
+   */
+  #insert(
+    orderId: string,
+    later: boolean,
+    mayDefer: boolean,
+    simulationEvents: SimulationEvent[],
+    assignments: AssignmentOutcome[],
+  ): "yes" | "no" | "failed" | "not_yet" | "cheaper_from_depot" {
+    const snapshot = this.#engine.getRouteProgressSnapshot();
+    const input = {
+      snapshot,
+      graph: this.#graph,
+      orders: this.#planningOrders(),
+      vehicles: this.#vehicles,
+      assignments: this.#engine.getOrderAssignments(),
+      orderId,
+      time: this.#time,
+      maxExtraTime: later ? this.#separateTrip(orderId, this.#vehicles) : undefined,
+    };
+    const c = planInsertion(input);
+    if (!c.ok) {
+      assignments.push({ orderId, kind: "insert_failed", reason: c.reason, detail: c.detail });
+      return "failed";
+    }
+    let plan:
+      | { mode: "C" | "B"; vehicleId: string; routeId: string; fromVersion: number; toVersion: number; delta: number;
+          latenessAdded?: number;
+          expectedSimTime: number; expectedRoute: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["expectedRoute"];
+          expectedVehicleState: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["expectedVehicleState"];
+          route: Parameters<SimulationEngine["replaceCommittedPlan"]>[0]["newRoute"] }
+      | null = null;
+    if (c.plan.kind === "inserted") {
+      plan = { ...c.plan, mode: "C" };
+    } else if (later) {
+      return "not_yet";
+    } else {
+      const b = planInsertionModeB(input);
+      if (!b.ok) {
+        assignments.push({ orderId, kind: "insert_failed", reason: b.reason, detail: b.detail });
+        return "failed";
+      }
+      if (b.plan.kind === "replanned") {
+        plan = { ...b.plan, mode: "B" };
+      }
+    }
+    if (plan === null) {
+      return "no";
+    }
+    if (mayDefer && (plan.latenessAdded ?? 0) > TIME_TOLERANCE && this.#mayLeaveDepot()) {
+      const ready = vehiclesAtDepot({
+        snapshot,
+        vehicles: this.getVehicles(),
+        candidates: this.#depotCandidates(),
+      });
+      if (this.#separateTrip(orderId, ready) < plan.delta - TIME_TOLERANCE) {
+        return "cheaper_from_depot";
+      }
+    }
+    const committed = this.#engine.replaceCommittedPlan({
+      vehicleId: plan.vehicleId,
+      expectedSimTime: plan.expectedSimTime,
+      expectedRoute: plan.expectedRoute,
+      expectedVehicleState: plan.expectedVehicleState,
+      newRoute: plan.route,
+    });
+    if (!committed.ok) {
+      assignments.push({ orderId, kind: "insert_failed", reason: committed.reason, detail: committed.detail });
+      return "failed";
+    }
+    this.#unassigned.delete(orderId);
+    simulationEvents.push(...committed.events);
+    assignments.push({
+      orderId,
+      kind: "inserted",
+      mode: plan.mode,
+      vehicleId: plan.vehicleId,
+      routeId: plan.routeId,
+      fromVersion: plan.fromVersion,
+      toVersion: plan.toVersion,
+      delta: plan.delta,
+    });
+    return "yes";
+  }
+
+  /** What a trip from the depot for this order alone would cost (M12). */
+  #separateTrip(orderId: string, vehicles: readonly Vehicle[]): number {
+    const order = this.#planningOrders().find((o) => o.id === orderId);
+    if (order === undefined || this.#time === undefined) {
+      return Number.POSITIVE_INFINITY;
+    }
+    const { depotNodeId, simTime } = this.#engine.getState();
+    return separateTripCost({
+      order,
+      depotNodeId,
+      cost: travelCosts(this.#graph, [depotNodeId, order.nodeId]),
+      simTime,
+      time: this.#time,
+      vehicles,
+      snapshot: this.#engine.getRouteProgressSnapshot(),
+    });
   }
 
   /**
    * M11: lets one repaired vehicle continue with what fits of the waiting
-   * orders, in one engine operation. Returns the orders that still wait. A
-   * vehicle that cannot get home, or was refused, keeps awaiting its return.
+   * orders, in one engine operation; the orders reserved for it come first
+   * (M12). Returns the orders it took. A vehicle that cannot get home, or was
+   * refused, keeps awaiting its return.
    */
   #returnVehicle(
     vehicleId: string,
     waiting: readonly string[],
+    reserved: readonly string[],
     simulationEvents: SimulationEvent[],
     assignments: AssignmentOutcome[],
-  ): readonly string[] {
+  ): ReadonlySet<string> {
     if (this.#engine.getState().status !== "running") {
       this.#returns.push({ vehicleId, kind: "too_late" });
-      return waiting;
+      return new Set();
     }
+    const ready = this.#mayLeaveDepot()
+      ? vehiclesAtDepot({
+          snapshot: this.#engine.getRouteProgressSnapshot(),
+          vehicles: this.getVehicles(),
+          candidates: this.#depotCandidates(),
+        })
+      : [];
     const planned = planReturn({
       snapshot: this.#engine.getRouteProgressSnapshot(),
       graph: this.#graph,
       depotNodeId: this.#engine.getState().depotNodeId,
-      orders: this.#processor.getOrders(),
+      orders: this.#planningOrders(),
       vehicles: this.#vehicles,
       vehicleId,
-      waitingOrderIds: waiting,
+      waitingOrderIds: [...reserved, ...waiting],
+      reservedOrderIds: reserved,
+      time: this.#time,
+      separately: (order) => this.#separateTrip(order.id, ready),
     });
     if (!planned.ok) {
       this.#returns.push({ vehicleId, kind: "failed", reason: planned.reason, detail: planned.detail });
-      return waiting;
+      return new Set();
     }
     const plan = planned.plan;
     if (plan.kind === "no_way_home") {
       this.#returns.push({ vehicleId, kind: "waiting_for_road", nodeId: plan.nodeId });
-      return waiting;
+      return new Set();
     }
 
     const returned = this.#engine.returnToService({
@@ -1486,7 +1941,7 @@ export class OperationalEventOrchestrator {
     });
     if (!returned.ok) {
       this.#returns.push({ vehicleId, kind: "failed", reason: returned.reason, detail: returned.detail });
-      return waiting;
+      return new Set();
     }
     this.#awaitingReturn.delete(vehicleId);
     simulationEvents.push(...returned.events);
@@ -1504,8 +1959,7 @@ export class OperationalEventOrchestrator {
       nodeId: plan.expectedVehicleState.currentNodeId,
       takenOrders: plan.sequence,
     });
-    const taken = new Set(plan.sequence);
-    return waiting.filter((orderId) => !taken.has(orderId));
+    return new Set(plan.sequence);
   }
 
   /**
@@ -1532,12 +1986,13 @@ export class OperationalEventOrchestrator {
    * (M10) and home ones (M11), as the policies allow. One vehicle at a time on
    * a fresh snapshot, until none can take any of the rest. One engine
    * operation per vehicle; its orders leave the pool only if it succeeded.
+   * Returns the orders nobody left for.
    */
   #dispatchPass(
     orderIds: readonly string[],
     simulationEvents: SimulationEvent[],
     assignments: AssignmentOutcome[],
-  ): void {
+  ): readonly string[] {
     let waiting = orderIds;
     while (waiting.length > 0) {
       const { status, depotNodeId } = this.#engine.getState();
@@ -1548,10 +2003,11 @@ export class OperationalEventOrchestrator {
         snapshot: this.#engine.getRouteProgressSnapshot(),
         graph: this.#graph,
         depotNodeId,
-        orders: this.#processor.getOrders(),
+        orders: this.#planningOrders(),
         vehicles: this.getVehicles(),
         waitingOrderIds: waiting,
-        candidates: { parked: this.#reserve === "dispatch", home: this.#home === "next_trip" },
+        candidates: this.#depotCandidates(),
+        time: this.#time,
       });
       if (!planned.ok) {
         for (const orderId of waiting) {
@@ -1589,9 +2045,7 @@ export class OperationalEventOrchestrator {
         });
       }
     }
-    for (const orderId of waiting) {
-      assignments.push({ orderId, kind: "still_unassigned" });
-    }
+    return waiting;
   }
 
   #cancelledOrderIds(): readonly string[] {
@@ -1606,6 +2060,9 @@ export class OperationalEventOrchestrator {
       snapshot: this.#engine.getRouteProgressSnapshot(),
       graph: this.#graph,
       orders: this.#processor.getOrders(),
+      ...(this.#time === undefined
+        ? {}
+        : { time: { simTime: this.#engine.getState().simTime, rules: this.#time } }),
       vehicles: this.#vehicles,
       heldOrders: this.#held,
       unassignedOrders: this.#unassigned,

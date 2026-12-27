@@ -4,6 +4,8 @@ import {
 } from "./affectedEntities.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute, RouteLeg, RouteLegKind } from "./routeExpansion.js";
+import { projectRoute, TIME_TOLERANCE, tripDeadline, windowsOf, type TimeRules } from "./schedule.js";
+import { shortestPath } from "./shortestPath.js";
 import type {
   FinishedTrip,
   OrderAssignment,
@@ -73,6 +75,14 @@ import type { Order, Vehicle } from "./types.js";
  *                     every routed vehicle in it is broken down in the engine
  *                     or had already completed its route.
  *
+ *   ROUTE_DURATION    (M12, checked only when `time` is given) no vehicle on the
+ *                     road will be out longer than the maximum route duration,
+ *                     unless driving straight to the depot from where it can
+ *                     first decide would take too long as well. The return is
+ *                     predicted at current weights. Not checked for a vehicle
+ *                     whose road is closed ahead (a hazard): when it can go on
+ *                     is unknown.
+ *
  * Trips (M11): `snapshot.finishedTrips` are checked like routes (COMMITMENT,
  * ROUTE_STRUCTURE, UNIQUE_ASSIGNMENT, CAPACITY) and must be completed; what
  * they served and skipped stays a location of those orders. A vehicle's
@@ -108,7 +118,8 @@ export type FleetInvariant =
   | "CAPACITY"
   | "ORDER_STATUS"
   | "ASSIGNMENT_CONSISTENCY"
-  | "VEHICLE_STATUS";
+  | "VEHICLE_STATUS"
+  | "ROUTE_DURATION";
 
 export interface FleetInvariantViolation {
   readonly invariant: FleetInvariant;
@@ -141,6 +152,8 @@ export interface FleetInvariantInput {
   readonly unassignedOrders?: ReadonlySet<string>;
   /** Vehicles with an applied breakdown, from the event registry (M9). */
   readonly brokenDownVehicleIds?: ReadonlySet<string>;
+  /** Enables ROUTE_DURATION (M12). */
+  readonly time?: { readonly simTime: number; readonly rules: TimeRules };
 }
 
 export interface FleetInvariantReport {
@@ -309,6 +322,20 @@ export function checkFleetInvariants(
             });
           }
         }
+      }
+    }
+
+    // ROUTE_DURATION
+    if (
+      input.time !== undefined &&
+      Number.isFinite(input.time.rules.maxRouteDuration) &&
+      state !== undefined &&
+      modifiableFrom !== null &&
+      !hazards.some((hazard) => hazard.vehicleId === vehicleId)
+    ) {
+      const problem = durationProblem(route, state, modifiableFrom, input, input.time);
+      if (problem !== null) {
+        fail("ROUTE_DURATION", problem);
       }
     }
   }
@@ -569,6 +596,38 @@ function orderStatusViolations(
   }
 
   return found;
+}
+
+/** See ROUTE_DURATION; null when the limit holds or cannot be held. */
+function durationProblem(
+  route: ExpandedRoute,
+  state: VehicleSimulationState,
+  boundary: RouteEdgePosition,
+  input: FleetInvariantInput,
+  { simTime, rules }: NonNullable<FleetInvariantInput["time"]>,
+): string | null {
+  const { graph } = input;
+  const projection = projectRoute({
+    route,
+    state,
+    boundary,
+    simTime,
+    graph,
+    windows: windowsOf(input.orders),
+    serviceTimePerStop: rules.serviceTimePerStop,
+  });
+  if (projection === null || projection.decisionTime === null) {
+    return null;
+  }
+  const leg = route.legs[boundary.legIndex];
+  const lastEdgeId = leg?.edgeIds.slice(0, boundary.edgeIndexInLeg).at(-1);
+  const from = lastEdgeId === undefined ? (leg?.fromNodeId ?? "") : graph.getEdge(lastEdgeId).toNodeId;
+  const home = shortestPath(graph, from, route.depotNodeId);
+  const deadline = tripDeadline(state, simTime, rules);
+  const earliest = home.reachable ? projection.decisionTime + home.distance : Number.POSITIVE_INFINITY;
+  return projection.returnTime > Math.max(deadline, earliest) + TIME_TOLERANCE
+    ? `Vehicle ${route.vehicleId} would be back at ${String(projection.returnTime)}, after its limit ${String(deadline)}`
+    : null;
 }
 
 function assignmentViolations(

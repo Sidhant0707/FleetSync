@@ -354,11 +354,21 @@ describe("order_created", () => {
     expectRejected({ ...created, demand } as OperationalEvent, "INVALID_DEMAND");
   });
 
-  it("rejects a time window until time windows are supported", () => {
-    expectRejected(
-      { ...created, window: { earliest: 10, latest: 20 } } as OperationalEvent,
-      "WINDOW_NOT_SUPPORTED",
-    );
+  it.each([
+    ["an ordinary window", { earliest: 10, latest: 20 }],
+    ["a single instant", { earliest: 10, latest: 10 }],
+    ["a window that is already over", { earliest: 0, latest: 0 }],
+  ])("accepts %s (M12)", (_label, window) => {
+    expectAccepted({ ...created, window } as OperationalEvent, false);
+  });
+
+  it.each([
+    ["ends before it starts", { earliest: 20, latest: 10 }],
+    ["starts before 0", { earliest: -1, latest: 10 }],
+    ["has no start", { earliest: Number.NaN, latest: 10 }],
+    ["has no end", { earliest: 0, latest: Number.POSITIVE_INFINITY }],
+  ])("rejects a window that %s (M12)", (_label, window) => {
+    expectRejected({ ...created, window } as OperationalEvent, "INVALID_TIME_WINDOW");
   });
 
   it("accepts an order whose node is currently unreachable", () => {
@@ -407,6 +417,23 @@ describe("order_cancelled", () => {
 });
 
 describe("vehicle_broken_down", () => {
+  it("accepts an expected repair time (M12)", () => {
+    expectAccepted(
+      { ...VALID_EVENTS.vehicle_broken_down, expectedRepairDuration: 0.5 } as OperationalEvent,
+      false,
+    );
+  });
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects an expected repair time of %s (M12)",
+    (expectedRepairDuration) => {
+      expectRejected(
+        { ...VALID_EVENTS.vehicle_broken_down, expectedRepairDuration } as OperationalEvent,
+        "INVALID_REPAIR_DURATION",
+      );
+    },
+  );
+
   it("rejects an unknown vehicle", () => {
     expectRejected(
       { ...VALID_EVENTS.vehicle_broken_down, vehicleId: "v-nope" } as OperationalEvent,

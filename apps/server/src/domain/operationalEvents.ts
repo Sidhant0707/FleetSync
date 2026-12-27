@@ -1,4 +1,5 @@
 import type { RoadGraph } from "./RoadGraph.js";
+import { windowProblem } from "./schedule.js";
 import type { Order, RoadEdge, SoftTimeWindow, Vehicle } from "./types.js";
 
 /**
@@ -42,9 +43,9 @@ import type { Order, RoadEdge, SoftTimeWindow, Vehicle } from "./types.js";
  *
  * Other decisions
  * ---------------
- *   - order_created with a `window` is rejected (WINDOW_NOT_SUPPORTED): soft
- *     time windows are not implemented, and a field must not be silently
- *     ignored.
+ *   - order_created may carry a soft time `window` (M12): finite,
+ *     0 <= earliest <= latest. A window that is already over is valid; the
+ *     order will simply be late.
  *   - travel_time_changed carries an ABSOLUTE multiplier (finite, > 0) on the
  *     edge's base weight; 1 resets it. On a closed edge it is rejected
  *     (EDGE_CLOSED), because RoadGraph.setTravelTimeMultiplier throws there
@@ -54,7 +55,9 @@ import type { Order, RoadEdge, SoftTimeWindow, Vehicle } from "./types.js";
  *   - vehicle_broken_down is valid for any known vehicle, also one without a
  *     route or one that already completed it. It lasts until a
  *     vehicle_available event (M11). What happens to its orders is the
- *     orchestrator's concern (M9).
+ *     orchestrator's concern (M9). It may carry `expectedRepairDuration`
+ *     (M12), finite and > 0: an estimate that helps to decide what to do with
+ *     the orders. It repairs nothing by itself.
  *   - vehicle_available (M11) is valid for any known vehicle. The vehicle is
  *     repaired where it stands; how it continues is the orchestrator's
  *     concern.
@@ -110,7 +113,7 @@ export interface OrderCreatedEvent extends OperationalEventBase {
   readonly orderId: string;
   readonly nodeId: string;
   readonly demand: number;
-  /** Not supported yet: presence is rejected, see module doc. */
+  /** Soft delivery window (M12), see module doc. */
   readonly window?: SoftTimeWindow;
 }
 
@@ -122,6 +125,8 @@ export interface OrderCancelledEvent extends OperationalEventBase {
 export interface VehicleBrokenDownEvent extends OperationalEventBase {
   readonly type: "vehicle_broken_down";
   readonly vehicleId: string;
+  /** Estimated minutes until it is repaired, if anybody knows (M12). */
+  readonly expectedRepairDuration?: number;
 }
 
 export interface VehicleAvailableEvent extends OperationalEventBase {
@@ -168,7 +173,8 @@ export type OperationalEventRejectionReason =
   | "DUPLICATE_ORDER_ID"
   | "NODE_NOT_IN_GRAPH"
   | "INVALID_DEMAND"
-  | "WINDOW_NOT_SUPPORTED"
+  | "INVALID_TIME_WINDOW"
+  | "INVALID_REPAIR_DURATION"
   | "ORDER_ALREADY_DELIVERED"
   /**
    * Cancelling an order whose stop the vehicle is servicing right now. Not
@@ -312,11 +318,9 @@ function validateOrderCreated(
     );
   }
 
-  if (event.window !== undefined) {
-    return reject(
-      "WINDOW_NOT_SUPPORTED",
-      `Event ${event.id} order ${event.orderId} sets a time window, which is not supported yet`,
-    );
+  const problem = event.window === undefined ? null : windowProblem(event.window);
+  if (problem !== null) {
+    return reject("INVALID_TIME_WINDOW", `Event ${event.id} order ${event.orderId}: ${problem}`);
   }
 
   // No reachability check: an unreachable destination is still a valid order.
@@ -354,6 +358,14 @@ function validateVehicleBrokenDown(
     return reject(
       "UNKNOWN_VEHICLE",
       `Event ${event.id} references unknown vehicle ID: ${event.vehicleId}`,
+    );
+  }
+
+  const duration = event.expectedRepairDuration;
+  if (duration !== undefined && (!Number.isFinite(duration) || duration <= 0)) {
+    return reject(
+      "INVALID_REPAIR_DURATION",
+      `Event ${event.id} has invalid expectedRepairDuration: ${String(duration)}`,
     );
   }
 

@@ -298,7 +298,13 @@ describe("orchestrator vehicle_available (M11)", () => {
 
 describe("orchestrator next trips (M11): homeVehicles", () => {
   it("product policies: reassign, dispatch and next trips", () => {
-    expect(PRODUCT_POLICIES).toEqual({ unreachablePolicy: "reassign", reserveVehicles: "dispatch", homeVehicles: "next_trip" });
+    // M12 added the route limit of the frozen design (8 hours, in minutes).
+    expect(PRODUCT_POLICIES).toEqual({
+      unreachablePolicy: "reassign",
+      reserveVehicles: "dispatch",
+      homeVehicles: "next_trip",
+      maxRouteDuration: 480,
+    });
   });
 
   it("a waiting order leaves with the first vehicle that gets home, at that very moment", () => {

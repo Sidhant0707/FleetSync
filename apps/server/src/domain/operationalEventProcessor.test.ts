@@ -558,7 +558,7 @@ describe("OperationalEventProcessor rejects invalid events without applying them
     expect(graph.getEdge("B-D").currentWeight).toBe(5);
   });
 
-  it("rejects a duplicate order and an unsupported time window, registering neither", () => {
+  it("rejects a duplicate order and an invalid time window, registering neither", () => {
     const { processor } = harness();
 
     expect(processor.process(orderCreated("e1", 1, "A"))).toMatchObject({
@@ -573,9 +573,9 @@ describe("OperationalEventProcessor rejects invalid events without applying them
         orderId: "O9",
         nodeId: "U",
         demand: 1,
-        window: { earliest: 0, latest: 10 },
+        window: { earliest: 10, latest: 0 },
       }),
-    ).toMatchObject({ status: "rejected", reason: "WINDOW_NOT_SUPPORTED" });
+    ).toMatchObject({ status: "rejected", reason: "INVALID_TIME_WINDOW" });
     expect(processor.getOrders().map((order) => order.id)).toEqual(["A", "B"]);
   });
 });

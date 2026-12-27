@@ -25,7 +25,18 @@
  * best re-optimized score (ties: smaller stop ID), until the tour is
  * feasible. When the end itself cannot be reached from the start, no tour
  * exists: `depotReachable` is false.
+ *
+ * Time (M12, only with `timing`): a tour also has arrival times. Its cost then
+ * is travel plus the weighted lateness of its stops, and the time by which it
+ * misses the deadline (`overtime`) is compared before the cost, right after
+ * the missing legs. Stops are dropped in the same way while the tour misses
+ * the deadline by more than driving straight from start to end would; they are
+ * reported in `outOfTime`, not in `dropped`. At the end every one of them that
+ * still fits somewhere is put back.
  */
+
+import { TIME_TOLERANCE } from "./schedule.js";
+import type { SoftTimeWindow } from "./types.js";
 
 /** Directed travel cost; Number.POSITIVE_INFINITY when there is no path. */
 export type CostFunction = (fromNodeId: string, toNodeId: string) => number;
@@ -33,6 +44,17 @@ export type CostFunction = (fromNodeId: string, toNodeId: string) => number;
 export interface SequenceStop {
   readonly id: string;
   readonly nodeId: string;
+  /** Used only with `timing`. */
+  readonly window?: SoftTimeWindow | undefined;
+}
+
+/** When the tour starts, and what its times mean (M12). */
+export interface SequenceTiming {
+  readonly startTime: number;
+  /** The tour should end by then. Infinity: whenever. */
+  readonly deadline: number;
+  readonly serviceTimePerStop: number;
+  readonly latenessWeight: number;
 }
 
 export type SequenceMove = "two_opt" | "or_opt";
@@ -52,13 +74,17 @@ export interface SequenceInput extends SequenceLimits {
   /** Current order: the warm start. */
   readonly stops: readonly SequenceStop[];
   readonly cost: CostFunction;
+  readonly timing?: SequenceTiming | undefined;
 }
 
 export interface SequenceScore {
   /** Legs without a path. Zero means the tour is feasible. */
   readonly infiniteLegs: number;
-  /** Sum of the finite leg costs. */
+  /** Sum of the finite leg costs; with timing, plus the weighted lateness. */
   readonly cost: number;
+  /** Only with timing: minutes after the deadline, and late minutes in total. */
+  readonly overtime?: number;
+  readonly lateness?: number;
 }
 
 export interface SequenceResult {
@@ -78,6 +104,8 @@ export interface FeasibleSequenceResult extends SequenceResult {
   readonly depotReachable: boolean;
   /** Stops removed to reach feasibility, in removal order. */
   readonly dropped: readonly string[];
+  /** Stops removed to meet the deadline, in removal order (M12). */
+  readonly outOfTime: readonly string[];
   /** Score of the warm start, before any change. */
   readonly initialScore: SequenceScore;
 }
@@ -92,7 +120,11 @@ export function scoreSequence(
   endNodeId: string,
   stops: readonly SequenceStop[],
   cost: CostFunction,
+  timing?: SequenceTiming,
 ): SequenceScore {
+  if (timing !== undefined) {
+    return scoreTimedSequence(startNodeId, endNodeId, stops, cost, timing);
+  }
   let infiniteLegs = 0;
   let total = 0;
   let from = startNodeId;
@@ -108,10 +140,53 @@ export function scoreSequence(
   return { infiniteLegs, cost: total };
 }
 
+function scoreTimedSequence(
+  startNodeId: string,
+  endNodeId: string,
+  stops: readonly SequenceStop[],
+  cost: CostFunction,
+  timing: SequenceTiming,
+): SequenceScore {
+  let infiniteLegs = 0;
+  let travel = 0;
+  let lateness = 0;
+  let time = timing.startTime;
+  let from = startNodeId;
+  const drive = (to: string): void => {
+    const leg = cost(from, to);
+    if (Number.isFinite(leg)) {
+      travel += leg;
+      time += leg;
+    } else {
+      infiniteLegs += 1;
+    }
+    from = to;
+  };
+  for (const stop of stops) {
+    drive(stop.nodeId);
+    if (stop.window !== undefined) {
+      if (time > stop.window.latest) lateness += time - stop.window.latest;
+      if (time < stop.window.earliest) time = stop.window.earliest;
+    }
+    time += timing.serviceTimePerStop;
+  }
+  drive(endNodeId);
+  return {
+    infiniteLegs,
+    cost: travel + timing.latenessWeight * lateness,
+    overtime: Math.max(0, time - timing.deadline),
+    lateness,
+  };
+}
+
 /** True when `a` is strictly better than `b`. */
 export function isBetter(a: SequenceScore, b: SequenceScore): boolean {
   if (a.infiniteLegs !== b.infiniteLegs) {
     return a.infiniteLegs < b.infiniteLegs;
+  }
+  const overtime = (a.overtime ?? 0) - (b.overtime ?? 0);
+  if (Math.abs(overtime) > TIME_TOLERANCE) {
+    return overtime < 0;
   }
   // Relative tolerance so float noise can never make the search cycle.
   return a.cost < b.cost - 1e-9 * Math.max(1, Math.abs(b.cost));
@@ -123,7 +198,7 @@ export function optimizeSequence(input: SequenceInput): SequenceResult {
   const maxEvaluations = input.maxEvaluations ?? DEFAULT_MAX_EVALUATIONS;
   const moves = new Set<SequenceMove>(input.moves ?? ["two_opt", "or_opt"]);
   const score = (stops: readonly SequenceStop[]): SequenceScore =>
-    scoreSequence(input.startNodeId, input.endNodeId, stops, input.cost);
+    scoreSequence(input.startNodeId, input.endNodeId, stops, input.cost, input.timing);
 
   let current = [...input.stops];
   let best = score(current);
@@ -172,8 +247,8 @@ export function optimizeSequence(input: SequenceInput): SequenceResult {
  * See the module doc for the drop rule.
  */
 export function planFeasibleSequence(input: SequenceInput): FeasibleSequenceResult {
-  const { startNodeId, endNodeId, cost } = input;
-  const initialScore = scoreSequence(startNodeId, endNodeId, input.stops, cost);
+  const { startNodeId, endNodeId, cost, timing } = input;
+  const initialScore = scoreSequence(startNodeId, endNodeId, input.stops, cost, timing);
 
   if (!Number.isFinite(cost(startNodeId, endNodeId))) {
     return Object.freeze({
@@ -187,6 +262,7 @@ export function planFeasibleSequence(input: SequenceInput): FeasibleSequenceResu
       feasible: false,
       depotReachable: false,
       dropped: Object.freeze([]),
+      outOfTime: Object.freeze([]),
     });
   }
 
@@ -216,7 +292,12 @@ export function planFeasibleSequence(input: SequenceInput): FeasibleSequenceResu
   };
 
   let result = run(remaining);
-  while (result.score.infiniteLegs > 0 && remaining.length > 0) {
+  const outOfTime: SequenceStop[] = [];
+  const allowed = unavoidableOvertime(input) + TIME_TOLERANCE;
+  while (
+    (result.score.infiniteLegs > 0 || (result.score.overtime ?? 0) > allowed) &&
+    remaining.length > 0
+  ) {
     let bestDrop: { stop: SequenceStop; result: SequenceResult } | null = null;
     for (const stop of [...remaining].sort((a, b) => compareIds(a.id, b.id))) {
       const trial = run(remaining.filter((other) => other !== stop));
@@ -229,12 +310,28 @@ export function planFeasibleSequence(input: SequenceInput): FeasibleSequenceResu
     }
     const removed = bestDrop.stop;
     remaining = remaining.filter((stop) => stop !== removed);
-    dropped.push(removed.id);
+    if (result.score.infiniteLegs > 0) {
+      dropped.push(removed.id);
+    } else {
+      outOfTime.push(removed);
+    }
     result = bestDrop.result;
+  }
+
+  // Two stops may only have been too much together with a third one that was
+  // dropped later: whatever still fits goes back in.
+  for (const stop of [...outOfTime]) {
+    const order = result.order.map((id) => input.stops.find((s) => s.id === id) as SequenceStop);
+    const place = cheapestPosition(input, order, stop);
+    if (place.score.infiniteLegs === 0 && (place.score.overtime ?? 0) <= allowed) {
+      outOfTime.splice(outOfTime.indexOf(stop), 1);
+      result = run(place.stops);
+    }
   }
 
   const unchangedOrder =
     dropped.length === 0 &&
+    outOfTime.length === 0 &&
     result.order.every((id, index) => id === input.stops[index]?.id);
 
   return Object.freeze({
@@ -248,7 +345,37 @@ export function planFeasibleSequence(input: SequenceInput): FeasibleSequenceResu
     feasible: result.score.infiniteLegs === 0,
     depotReachable: true,
     dropped: Object.freeze(dropped),
+    outOfTime: Object.freeze(outOfTime.map((stop) => stop.id)),
   });
+}
+
+/** How late the end is reached even without any stop. */
+export function unavoidableOvertime(
+  input: Pick<SequenceInput, "startNodeId" | "endNodeId" | "cost" | "timing">,
+): number {
+  return (
+    scoreSequence(input.startNodeId, input.endNodeId, [], input.cost, input.timing).overtime ?? 0
+  );
+}
+
+/**
+ * The best place for one more stop in a fixed order; ties: the last one, so
+ * stops that are added one after the other keep that order.
+ */
+export function cheapestPosition(
+  input: Pick<SequenceInput, "startNodeId" | "endNodeId" | "cost" | "timing">,
+  order: readonly SequenceStop[],
+  stop: SequenceStop,
+): { readonly stops: readonly SequenceStop[]; readonly score: SequenceScore } {
+  let best: { stops: SequenceStop[]; score: SequenceScore } | null = null;
+  for (let index = 0; index <= order.length; index++) {
+    const stops = [...order.slice(0, index), stop, ...order.slice(index)];
+    const score = scoreSequence(input.startNodeId, input.endNodeId, stops, input.cost, input.timing);
+    if (best === null || !isBetter(best.score, score)) {
+      best = { stops, score };
+    }
+  }
+  return best as { stops: SequenceStop[]; score: SequenceScore };
 }
 
 /** Candidate orders in a fixed scan order: all 2-opt moves, then Or-opt. */
