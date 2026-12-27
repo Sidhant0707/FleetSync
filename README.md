@@ -2,7 +2,7 @@
 
 Real-Time Dynamic Vehicle Routing and Dispatch Simulation
 
-## Live dispatch demo (M13)
+## Live dispatch demo (M14)
 
 From the repository root with Node 24 and npm, run:
 
@@ -12,9 +12,12 @@ npm run build
 npm run start --workspace=apps/server
 ```
 
-Open http://localhost:4000 in one tab. The server holds one simulation in memory.
-The browser sends one-minute advances every 600 ms while playing. Pause stops
-that timer. Reloading reads the current run. Reset or a server restart clears it.
+Open http://localhost:4000 in two tabs. Both control the same in-memory run.
+Click **Start** and **Play** in one, then **Pause** in the other. The server
+advances one simulated minute every 600 ms, even with every tab closed.
+Reloading reads the current run. Reset or a server restart clears it for everyone.
+The header shows **Live** when subscribed, **Polling** during HTTP fallback,
+or **Offline** if the server is unavailable. Offline controls wait for a refresh.
 Build again after changing the web sources. Run `npm test` after building.
 
 ### Try a disruption
@@ -33,9 +36,9 @@ Build again after changing the web sources. Run `npm test` after building.
 
 ### HTTP contract
 
-All paths below start with `/api/simulation`. The server entry point selects
-`SimulationService.live()`. The default service constructor keeps the original
-two-vehicle demo. There is no database or background clock.
+The server entry point selects `SimulationService.live()` and enables
+`liveUpdates`. The default server factory still offers the original HTTP-only
+demo. The following paths are relative to `/api/simulation`.
 
 - `GET /scenario` returns the initial plan even after road changes.
 - `GET /state` includes current orders, vehicles and a live `dispatch` section.
@@ -45,8 +48,9 @@ two-vehicle demo. There is no database or background clock.
   `noDepotPathOrderIds` subset lacks an open depot round trip.
 - `GET /events?sinceSeq=0` reads operator commands, system events and decisions.
   Use the returned `nextSeq` for the next request. Reset restarts the cursor at 0.
-- `POST /start`, `POST /advance` with `{"delta":1}`, and `POST /reset` keep their
-  existing roles. `POST /close` ends an idle run when `dispatch.canClose` is true.
+- `POST /start` starts paused at minute zero. `POST /advance` with `{"delta":1}`
+  steps while paused. `POST /reset` replaces the run and stops playback.
+  `POST /close` ends an idle run when `dispatch.canClose` is true.
   It can leave unresolved orders, which remain visible.
 - `POST /events` applies a JSON command at the current simulated minute. An
   optional unique `id` prevents duplicates. If supplied, `effectiveTime` must
@@ -63,3 +67,23 @@ two-vehicle demo. There is no database or background clock.
 | `{"type":"vehicle_available","vehicleId":"v1"}` | Return a van to service where it stopped |
 | `{"type":"order_created","orderId":"o10","nodeId":"A","demand":2,"window":{"earliest":40,"latest":41}}` | Add an order, optionally with a soft window |
 | `{"type":"order_cancelled","orderId":"o3"}` | Cancel an order before service begins |
+
+### Shared playback and updates
+
+Read `playback.run_id`, `revision` and `playing` from `GET /api/simulation/state`.
+Send the run ID as `X-FleetSync-Run` on writes to the original paths.
+Without that header they target whichever run is current. A stale ID returns 409.
+
+Under `/api/simulations/:id`, `POST /start` starts **and plays**. Use
+`POST /pause`, `POST /resume` and `POST /events` for controls. `GET /state`
+returns the full scenario, state and timeline. `GET /routes` and `GET /metrics`
+return the current routes and delivery statistics. Playback stops when no
+automatic work remains. Scheduled dispatch checks still run.
+
+The browser sends commands over HTTP. It subscribes through Socket.IO with
+`join_simulation { run_id }`. A join or reset delivers a full snapshot through
+`simulation.status_changed`. New decisions and events arrive through
+`event.logged`. Position updates use 250 ms batches. Other subscribers can
+also listen for `route.updated`, `optimization.completed` and `metrics.updated`.
+The dashboard ignores repeated revisions and requests a snapshot if an event
+is missing. During a socket outage it checks the server every 1.5 seconds.

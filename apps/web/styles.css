@@ -468,3 +468,22 @@ input, select {
   .records td, .records th { padding: 6px; font-size: 12px; }
   .map-label, .van-label { font-size: 15px; }
 }
+
+.connection {
+  color: #f4b860;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.connection::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.connection[data-link="Live"] { color: #52d6b1; }
+.connection[data-link="Offline"] { color: #ff8686; }

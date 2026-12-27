@@ -1,3 +1,5 @@
+import type { Playback } from "../../../packages/live.js";
+import { LiveFeed, type Connection, type Frame } from "./liveFeed.js";
 import { renderNetwork, vehicleColour } from "./network.js";
 import { eventForm, commandFields, commandPayload } from "./dispatchControls.js";
 import { escapeHtml } from "./format.js";
@@ -15,8 +17,8 @@ import {
 /**
  * Thin rendering shell.
  *
- * The browser owns nothing but pixels and a playback timer: every value shown
- * comes from the API, and every state change goes through the backend engine.
+ * Live playback belongs to the server. The local timer is retained only for
+ * a legacy HTTP service that does not advertise server playback.
  */
 
 const PLAY_INTERVAL_MS = 600;
@@ -40,6 +42,28 @@ const state: AppState = {
   error: null,
 };
 
+let feed: LiveFeed | undefined;
+let connection: Connection | undefined;
+let visibleRun: string | undefined;
+
+function updateLive(frame: Frame | null, link: Connection): void {
+  connection = link;
+  if (frame) {
+    if (frame.run_id !== visibleRun || state.simulation?.status === "not_started" && frame.state.status === "running") {
+      document.querySelector("#dispatch-form")?.remove();
+      state.error = null;
+    }
+    visibleRun = frame.run_id;
+    if (frame.scenario) state.scenario = frame.scenario;
+    state.simulation = frame.state;
+    state.playing = frame.playing;
+    state.events = [...frame.events.events];
+    state.nextSeq = frame.events.nextSeq;
+    if (frame.error) state.error = frame.error;
+  }
+  render();
+}
+
 let playTimer: number | null = null;
 let playbackGeneration = 0;
 
@@ -56,13 +80,17 @@ let playbackGeneration = 0;
 let queue: Promise<void> = Promise.resolve();
 
 function enqueue(action: () => Promise<void>): Promise<void> {
-  const next = queue.then(() => withErrorHandling(action));
+  const atClick = feed?.runId;
+  const next = queue.then(() => withErrorHandling(async () => {
+    if (atClick !== feed?.runId) return;
+    await action();
+  }));
   queue = next;
   return next;
 }
 
 async function apiGet<T>(path: string): Promise<T> {
-  const response = await fetch(path);
+  const response = await fetch(path, { signal: AbortSignal.timeout(8000) });
   const body = (await response.json()) as unknown;
 
   if (!response.ok) {
@@ -72,10 +100,11 @@ async function apiGet<T>(path: string): Promise<T> {
   return body as T;
 }
 
-async function apiPost<T>(path: string, payload: unknown): Promise<T> {
+async function apiPost(path: string, payload: unknown): Promise<void> {
   const response = await fetch(path, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    signal: AbortSignal.timeout(8000),
+    headers: { "content-type": "application/json", ...(feed ? { "x-fleetsync-run": feed.runId } : {}) },
     body: JSON.stringify(payload),
   });
   const body = (await response.json()) as unknown;
@@ -84,7 +113,7 @@ async function apiPost<T>(path: string, payload: unknown): Promise<T> {
     throw new Error(readError(body, response.status));
   }
 
-  return body as T;
+  if (feed) feed.acceptResponse(body as Frame);
 }
 
 function readError(body: unknown, status: number): string {
@@ -99,6 +128,7 @@ function readError(body: unknown, status: number): string {
 }
 
 async function refresh(): Promise<void> {
+  if (feed) return;
   state.simulation = await apiGet<SimulationStateDto>("/api/simulation/state");
   if (state.simulation.eventCount < state.nextSeq) {
     state.events = [];
@@ -118,26 +148,26 @@ async function withErrorHandling(action: () => Promise<void>): Promise<void> {
     state.error = null;
     await action();
   } catch (error) {
-    stopPlayback();
+    if (!feed) stopPlayback();
     state.error = error instanceof Error ? error.message : String(error);
     render();
   }
 }
 
 async function startSimulation(): Promise<void> {
-  await apiPost<unknown>("/api/simulation/start", {});
-  document.querySelector("#dispatch-form")?.remove();
+  await apiPost("/api/simulation/start", {});
+  if (!feed) document.querySelector("#dispatch-form")?.remove();
   await refresh();
 }
 
 async function advanceOnce(delta: number): Promise<void> {
-  await apiPost<unknown>("/api/simulation/advance", { delta });
+  await apiPost("/api/simulation/advance", { delta });
   await refresh();
 }
 
 async function resetSimulation(): Promise<void> {
-  stopPlayback();
-  await apiPost<unknown>("/api/simulation/reset", {});
+  await apiPost("/api/simulation/reset", {});
+  if (feed) return;
   state.events = [];
   state.nextSeq = 0;
   document.querySelector("#dispatch-form")?.remove();
@@ -149,7 +179,7 @@ function canPlay(): boolean {
 }
 
 function scheduleNextTick(): void {
-  if (!state.playing) {
+  if (feed || !state.playing) {
     return;
   }
 
@@ -214,7 +244,7 @@ function render(): void {
   }
 
   if (state.scenario === null || state.simulation === null) {
-    root.innerHTML = `<p role="status">${escapeHtml(state.error ?? "Loading scenario…")}</p>`;
+    root.innerHTML = `<p role="status">${escapeHtml(state.error ?? (connection === "Offline" ? "Disconnected. Retrying…" : "Loading scenario…"))}</p>`;
     return;
   }
 
@@ -239,6 +269,9 @@ function render(): void {
   history.querySelector(".scroll")!.scrollTop = scroll;
   document.querySelector(".workspace")!.classList.toggle("legacy", !state.simulation.dispatch);
   if (state.simulation.dispatch) updateDispatch(view);
+  if (connection === "Offline" || connection === "Connecting") {
+    for (const el of root.querySelectorAll<HTMLButtonElement>("button")) el.disabled = true;
+  }
   bindControls();
 }
 
@@ -294,7 +327,7 @@ function updateFields(rebuild: boolean): void {
       if (selected) before.value = selected;
     }
   }
-  const running = state.simulation.status === "running";
+  const running = state.simulation.status === "running" && connection !== "Offline" && connection !== "Connecting";
   for (const el of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")) el.disabled = !running;
   const target = fields.querySelector("select");
   form.querySelector("button")!.disabled = !running || !target?.value;
@@ -315,6 +348,7 @@ function renderHeader(view: DashboardView): string {
         <p class="muted">${escapeHtml(view.scenarioName)}</p>
       </div>
       <div class="header-status">
+        ${connection ? `<span class="connection" data-link="${connection}" role="status">${connection}</span>` : ""}
         <span class="${statusClass}">${view.canAdvance ? state.playing ? "Playing" : "Paused" : escapeHtml(view.statusLabel)}</span>
         <span class="sim-time">t = ${String(view.simTime)} min</span>
         <span class="muted">${view.deliveredCount}/${view.orderCount} delivered${view.cancelledCount ? " · " + view.cancelledCount + " cancelled" : ""}</span>
@@ -440,10 +474,9 @@ function bindControls(): void {
     void enqueue(() => advanceOnce(PLAY_DELTA));
   });
 
-  // Stopping the timer synchronously means no further tick is scheduled while
-  // the reset waits its turn in the queue.
+  // Only the legacy HTTP demo has a local playback timer to cancel.
   bind("#btn-reset", () => {
-    stopPlayback();
+    if (!feed) stopPlayback();
     void enqueue(resetSimulation);
   });
 
@@ -457,13 +490,18 @@ function bindControls(): void {
     });
   });
 
+  const run = feed?.runId;
   bind("#btn-play", () => {
-    startPlayback();
+    if (run) void enqueue(() => apiPost("/api/simulations/" + run + "/resume", {}));
+    else startPlayback();
   });
 
   bind("#btn-pause", () => {
-    stopPlayback();
-    render();
+    if (run) void enqueue(() => apiPost("/api/simulations/" + run + "/pause", {}));
+    else {
+      stopPlayback();
+      render();
+    }
   });
 }
 
@@ -474,7 +512,23 @@ function bind(selector: string, handler: () => void): void {
   }
 }
 
-void enqueue(async () => {
-  state.scenario = await apiGet<ScenarioDto>("/api/simulation/scenario");
-  await refresh();
-});
+async function initialize(): Promise<void> {
+  let initial: SimulationStateDto & { playback?: Playback };
+  try {
+    initial = await apiGet<typeof initial>("/api/simulation/state");
+  } catch (error) {
+    state.error = (error instanceof Error ? error.message : "Disconnected") + ". Retrying…";
+    render();
+    window.setTimeout(() => void enqueue(initialize), 1500);
+    return;
+  }
+  if (initial.playback) {
+    feed = new LiveFeed(initial.playback.run_id, updateLive);
+    await feed.connect();
+  } else {
+    state.scenario = await apiGet<ScenarioDto>("/api/simulation/scenario");
+    await refresh();
+  }
+}
+
+void enqueue(initialize);

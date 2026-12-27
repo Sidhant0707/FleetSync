@@ -13,6 +13,8 @@ import {
   sep,
 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { attachLiveUpdates } from "./liveUpdates.js";
+import type { PlaybackController } from "./playback.js";
 import { SimulationService } from "./simulationService.js";
 import {
   handleApiRequest,
@@ -22,6 +24,7 @@ import {
 export interface FleetSyncServerOptions {
   readonly service?: SimulationService;
   readonly webRoot?: string;
+  readonly liveUpdates?: boolean;
 }
 
 const DEFAULT_WEB_ROOT = resolve(
@@ -46,12 +49,13 @@ export function createFleetSyncServer(
     options.webRoot ?? DEFAULT_WEB_ROOT,
   );
 
-  return createServer((request, response) => {
+  const server = createServer((request, response) => {
     void handle(
       service,
       webRoot,
       request,
       response,
+      playback,
     ).catch((error: unknown) => {
       const message =
         error instanceof Error
@@ -68,6 +72,8 @@ export function createFleetSyncServer(
       });
     });
   });
+  const playback = options.liveUpdates ? attachLiveUpdates(server, service) : undefined;
+  return server;
 }
 
 async function handle(
@@ -75,6 +81,7 @@ async function handle(
   webRoot: string,
   request: IncomingMessage,
   response: ServerResponse,
+  playback?: PlaybackController,
 ): Promise<void> {
   const url = new URL(
     request.url ?? "/",
@@ -112,10 +119,10 @@ async function handle(
       body,
     };
 
-    const result = handleApiRequest(
-      service,
-      apiRequest,
-    );
+    const run = request.headers["x-fleetsync-run"];
+    const result = playback
+      ? playback.handle(apiRequest, Array.isArray(run) ? run[0] : run)
+      : handleApiRequest(service, apiRequest);
 
     sendJson(
       response,
