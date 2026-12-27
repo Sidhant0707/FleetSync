@@ -24,6 +24,9 @@ export interface ChainStopView {
 export interface VehicleView {
   readonly vehicleId: string;
   readonly routeId: string;
+  readonly version: number;
+  readonly trip: number;
+  readonly remainingEdges: readonly string[];
   readonly phase: string;
   readonly phaseLabel: string;
   readonly locationLabel: string;
@@ -41,6 +44,9 @@ export interface OrderView {
   readonly orderId: string;
   readonly nodeId: string;
   readonly assignedTo: string;
+  readonly demand: number;
+  readonly windowLabel: string;
+  readonly timing: string;
   readonly delivered: boolean;
   readonly statusLabel: string;
 }
@@ -50,6 +56,7 @@ export interface EventView {
   readonly simTime: number;
   readonly type: string;
   readonly detail: string;
+  readonly source?: EventDto["source"];
 }
 
 export interface NodeLayout {
@@ -71,8 +78,11 @@ export interface DashboardView {
   readonly simTime: number;
   readonly canStart: boolean;
   readonly canAdvance: boolean;
+  readonly canPlay: boolean;
+  readonly canClose: boolean;
   readonly isCompleted: boolean;
   readonly deliveredCount: number;
+  readonly cancelledCount: number;
   readonly orderCount: number;
   readonly vehicles: readonly VehicleView[];
   readonly orders: readonly OrderView[];
@@ -108,16 +118,31 @@ export function buildDashboardView(
 ): DashboardView {
   const layout = computeLayout(scenario.nodes, state.depotNodeId);
 
-  const routesByVehicle = new Map(
-    scenario.routes.map((route) => [route.vehicleId, route]),
-  );
-
-  const vehicles = state.vehicles.map((vehicle) =>
-    buildVehicleView(
-      vehicle,
-      routesByVehicle.get(vehicle.vehicleId) ?? null,
-    ),
-  );
+  const live = state.dispatch;
+  const cancelled = new Set(state.orders.filter((o) => o.status === "cancelled").map((o) => o.orderId));
+  const vehicles = state.vehicles.map((vehicle) => {
+    const route = live?.routes.find((r) => r.vehicleId === vehicle.vehicleId);
+    const current = live ? route : scenario.routes.find((r) => r.vehicleId === vehicle.vehicleId);
+    const broken = live?.brokenVehicleIds.includes(vehicle.vehicleId);
+    return buildVehicleView(
+      broken ? { ...vehicle, phase: "broken_down" } : vehicle,
+      current ?? null, cancelled, route?.trip ?? 1, broken ?? false,
+    );
+  });
+  // The engine creates a runtime only on first dispatch. Keep reserve vehicles visible.
+  if (live) {
+    for (const van of scenario.vehicles) {
+      if (vehicles.some((v) => v.vehicleId === van.id)) continue;
+      const broken = live.brokenVehicleIds.includes(van.id);
+      vehicles.push({
+        vehicleId: van.id, routeId: "", version: 0, trip: 0, remainingEdges: [],
+        phase: broken ? "broken_down" : "idle_at_depot", phaseLabel: broken ? "Broken down" : "Reserve",
+        locationLabel: "At depot", currentNodeId: state.depotNodeId, currentEdgeId: null,
+        edgeProgressPercent: 0, routeProgressPercent: 0, servedOrderIds: [],
+        totalTravelTime: 0, routeTravelTime: 0, chain: [],
+      });
+    }
+  }
 
   return {
     scenarioName: scenario.name,
@@ -125,18 +150,30 @@ export function buildDashboardView(
     simTime: state.simTime,
     canStart: state.status === "not_started",
     canAdvance: state.status === "running",
+    canPlay: live?.canPlay ?? (state.status === "running"),
+    canClose: live?.canClose ?? false,
     isCompleted: state.status === "completed",
     deliveredCount: state.orders.filter((order) => order.delivered).length,
+    cancelledCount: cancelled.size,
     orderCount: state.orders.length,
     vehicles,
     orders: state.orders.map((order) => ({
       orderId: order.orderId,
       nodeId: order.nodeId,
-      assignedTo: order.assignedRouteId ?? "unassigned",
+      assignedTo: order.assignedRouteId ?? (order.status === "cancelled" ? "—" : "unassigned"),
+      demand: order.demand,
+      windowLabel: order.window ? order.window.earliest + "–" + order.window.latest : "—",
+      timing: order.late === undefined ? "—" : order.late > 0 ? order.late + " min late"
+        : order.waited ? "Waited " + order.waited + " min" : "On time",
       delivered: order.delivered,
       statusLabel: order.delivered
         ? `Delivered at t=${String(order.deliveredAtSimTime ?? 0)} by ${String(order.deliveredByVehicleId ?? "?")}`
-        : "Pending",
+        : order.inService ? "In service"
+        : order.status === "cancelled" ? "Cancelled"
+        : order.status === "unreachable" ? "Unreachable"
+        : order.status === "assigned" ? "Assigned"
+        : live?.noDepotPathOrderIds.includes(order.orderId) ? "Unassigned · no depot path"
+        : live?.unassignedOrders.includes(order.orderId) ? "Unassigned" : "Pending",
     })),
     events: events.map(toEventView),
     layout,
@@ -151,12 +188,19 @@ export function buildDashboardView(
 function buildVehicleView(
   vehicle: VehicleDto,
   route: RouteDto | null,
+  cancelled: ReadonlySet<string>,
+  trip: number,
+  released: boolean,
 ): VehicleView {
   const routeTravelTime = route?.totalTravelTime ?? 0;
 
   return {
     vehicleId: vehicle.vehicleId,
     routeId: vehicle.routeId,
+    trip,
+    version: route?.version ?? 0,
+    remainingEdges: vehicle.phase === "broken_down" || vehicle.phase === "completed" ? []
+      : route?.legs.flatMap((l) => l.edgeIds).slice(vehicle.completedEdgeIds.length) ?? [],
     phase: vehicle.phase,
     phaseLabel: PHASE_LABELS[vehicle.phase] ?? vehicle.phase,
     locationLabel:
@@ -175,7 +219,8 @@ function buildVehicleView(
     servedOrderIds: vehicle.servedOrderIds,
     totalTravelTime: vehicle.totalTravelTime,
     routeTravelTime,
-    chain: buildChain(vehicle, route),
+    chain: released || !route ? [] :
+      buildChain(vehicle, { ...route, stops: route.stops.filter((s) => !cancelled.has(s.orderId)) }),
   };
 }
 
@@ -228,7 +273,7 @@ function buildChain(
     state:
       vehicle.phase === "completed"
         ? "done"
-        : currentAssigned || vehicle.phase === "broken_down"
+        : currentAssigned || vehicle.phase === "broken_down" || vehicle.phase === "idle_at_depot"
           ? "pending"
           : "current",
   });
@@ -253,7 +298,9 @@ function toEventView(event: EventDto): EventView {
     parts.push(`node ${event.nodeId}`);
   }
 
+  if (event.detail) parts.push(event.detail);
   return {
+    ...(event.source ? { source: event.source } : {}),
     seq: event.seq,
     simTime: event.simTime,
     type: event.type,

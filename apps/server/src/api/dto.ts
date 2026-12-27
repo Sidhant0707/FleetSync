@@ -1,3 +1,5 @@
+import type { OperationalEventType } from "../domain/operationalEvents.js";
+import type { DispatchState, DispatchOrder, DispatchEvent } from "../../../../packages/dispatch.js";
 import type { SimulationEvent } from "../domain/simulationEvents.js";
 import type {
   SimulationState,
@@ -90,7 +92,7 @@ export interface VehicleDto {
   readonly completedAtSimTime: number | null;
 }
 
-export interface OrderStatusDto {
+export interface OrderStatusDto extends DispatchOrder {
   readonly orderId: string;
   readonly nodeId: string;
   readonly demand: number;
@@ -102,6 +104,7 @@ export interface OrderStatusDto {
 }
 
 export interface SimulationStateDto {
+  readonly dispatch?: DispatchState<RouteDto>;
   readonly status: SimulationState["status"];
   readonly simTime: number;
   readonly depotNodeId: string;
@@ -111,10 +114,10 @@ export interface SimulationStateDto {
   readonly eventCount: number;
 }
 
-export interface EventDto {
+export interface EventDto extends DispatchEvent {
   readonly seq: number;
   readonly simTime: number;
-  readonly type: SimulationEvent["type"];
+  readonly type: SimulationEvent["type"] | OperationalEventType | "dispatch.decision";
   readonly vehicleId: string | null;
   readonly orderId: string | null;
   readonly edgeId: string | null;

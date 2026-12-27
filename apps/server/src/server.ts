@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { createFleetSyncServer } from "./api/httpServer.js";
+import { SimulationService } from "./api/simulationService.js";
 
 export const DEFAULT_PORT = 4000;
 
@@ -22,7 +23,7 @@ export function readPort(
 }
 
 export function startServer(port: number = readPort()) {
-  const server = createFleetSyncServer();
+  const server = createFleetSyncServer({ service: SimulationService.live() });
 
   server.on("error", (error: NodeJS.ErrnoException) => {
     if (error.code === "EADDRINUSE") {
