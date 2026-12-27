@@ -12,5 +12,11 @@
     "test": "node vitest-run.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "bench": "tsx src/evaluation/runBenchmarks.ts"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.4"
   }
 }
