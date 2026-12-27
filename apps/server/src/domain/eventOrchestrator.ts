@@ -700,6 +700,12 @@ export class OperationalEventOrchestrator {
     }
   }
 
+  /** Next automatic pool retry, even if every vehicle is stationary. */
+  getNextWakeUp(): number | null {
+    const time = this.#nextWakeUp();
+    return Number.isFinite(time) ? time : null;
+  }
+
   /** The unassigned pool, sorted. */
   getUnassignedOrders(): readonly string[] {
     return Object.freeze([...this.#unassigned].sort(compareIds));

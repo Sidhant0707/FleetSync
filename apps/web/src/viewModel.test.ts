@@ -1,3 +1,5 @@
+import { commandFields, commandPayload } from "./dispatchControls.js";
+import { renderNetwork } from "./network.js";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -551,5 +553,91 @@ describe("buildDashboardView", () => {
     );
 
     expect(view.markers).toEqual([]);
+  });
+});
+describe("live dispatch dashboard", () => {
+  function live(): NonNullable<SimulationStateDto["dispatch"]> {
+    const demo = scenario();
+    return {
+      routes: demo.routes.map((r) => ({ ...r, version: 4, trip: 2, stops: [...r.stops].reverse() })),
+      roads: demo.edges.map((e) => ({ id: e.id, status: "open", currentWeight: e.weight })),
+      brokenVehicleIds: [], unassignedOrders: [], noDepotPathOrderIds: [], unreachableOrders: [],
+      nextWakeUp: null, canPlay: true, canClose: false,
+    };
+  }
+
+  it("uses live stop order, version, trip and remaining roads after a repair", () => {
+    const view = buildDashboardView(scenario(), state({
+      status: "running", dispatch: live(),
+      vehicles: [vehicle({ phase: "traveling", completedEdgeIds: ["D-A"] })],
+    }), []);
+    expect(view.vehicles[0]).toMatchObject({ trip: 2, version: 4, remainingEdges: ["A-B", "B-D"] });
+    expect(view.vehicles[0]?.chain.map((s) => s.label)).toEqual(["Depot", "o2", "o1", "Depot"]);
+  });
+
+  it("shows a broken reserve and hides released stops and route lines", () => {
+    const demo = scenario();
+    const fleet = { ...demo, vehicles: [...demo.vehicles, { id: "v2", label: "Reserve", capacity: 10 }] };
+    const view = buildDashboardView(fleet, state({
+      status: "running", dispatch: { ...live(), brokenVehicleIds: ["v1", "v2"], canPlay: false, canClose: true },
+    }), []);
+    expect(view.vehicles.map((v) => v.phase)).toEqual(["broken_down", "broken_down"]);
+    expect(view.vehicles.every((v) => !v.chain.length && !v.remainingEdges.length)).toBe(true);
+    expect(view).toMatchObject({ canPlay: false, canClose: true, canAdvance: true });
+  });
+
+  it("keeps cancellations out of the chain and carries the actual late minutes", () => {
+    const [a, b] = state().orders;
+    const view = buildDashboardView(scenario(), state({
+      dispatch: live(), orders: [
+        { ...a!, status: "cancelled", assignedRouteId: null },
+        { ...b!, status: "delivered", delivered: true, late: 3, window: { earliest: 9, latest: 12 } },
+      ],
+    }), []);
+    expect(view.vehicles[0]?.chain.map((s) => s.label)).not.toContain("o1");
+    expect(view.orders[0]?.statusLabel).toBe("Cancelled");
+    expect(view.orders[1]).toMatchObject({ timing: "3 min late", windowLabel: "9–12" });
+  });
+
+  it("shows the operator and the resulting decision as separate entries", () => {
+    const base = { simTime: 4, vehicleId: null, orderId: null, edgeId: null, nodeId: null };
+    const view = buildDashboardView(scenario(), state(), [
+      { ...base, seq: 1, source: "operator", type: "road_closed", edgeId: "A-B" },
+      { ...base, seq: 2, source: "decision", type: "dispatch.decision", detail: "Detour via D" },
+    ]);
+    expect(view.events[0]).toMatchObject({ source: "operator", detail: "edge A-B" });
+    expect(view.events[1]).toMatchObject({ source: "decision", detail: "Detour via D" });
+  });
+
+  it("uses the directed road state and escapes order IDs in the map and form", () => {
+    const demo = scenario();
+    const dispatch = live();
+    const s = state({
+      orders: [{ ...state().orders[0]!, orderId: '"><b>' }],
+      dispatch: { ...dispatch, roads: dispatch.roads.map((r) =>
+        r.id === "D-A" ? { ...r, status: "closed", currentWeight: null } : r) },
+    });
+    const map = renderNetwork(buildDashboardView(demo, s, []), demo, s);
+    expect(map).toContain("D → A closed");
+    expect(map).toContain("&lt;b&gt;");
+    expect(commandFields("order_cancelled", demo, s)).not.toContain("<b>");
+    expect(commandFields("road_reopened", demo, s)).toContain('value="D-A"');
+    expect(commandFields("road_closed", demo, s)).not.toContain('value="D-A"');
+    expect(commandFields("road_closed", demo, s)).toContain('value="A-D"');
+  });
+
+  it("handles zero-based windows, incomplete windows and optional estimates", () => {
+    const fields = new FormData();
+    fields.set("type", "order_created");
+    fields.set("earliest", "0");
+    expect(() => commandPayload(fields)).toThrow("both ends");
+    fields.set("latest", "5");
+    fields.set("demand", "3");
+    expect(commandPayload(fields)).toEqual({ type: "order_created", window: { earliest: 0, latest: 5 }, demand: 3 });
+    const breakdown = new FormData();
+    breakdown.set("type", "vehicle_broken_down");
+    breakdown.set("vehicleId", "v2");
+    breakdown.set("expectedRepairDuration", "");
+    expect(commandPayload(breakdown)).toEqual({ type: "vehicle_broken_down", vehicleId: "v2" });
   });
 });

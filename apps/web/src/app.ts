@@ -1,3 +1,6 @@
+import { renderNetwork, vehicleColour } from "./network.js";
+import { eventForm, commandFields, commandPayload } from "./dispatchControls.js";
+import { escapeHtml } from "./format.js";
 import type {
   EventDto,
   EventsDto,
@@ -6,8 +9,6 @@ import type {
 } from "./apiTypes.js";
 import {
   buildDashboardView,
-  LAYOUT_HEIGHT,
-  LAYOUT_WIDTH,
   type DashboardView,
 } from "./viewModel.js";
 
@@ -40,6 +41,7 @@ const state: AppState = {
 };
 
 let playTimer: number | null = null;
+let playbackGeneration = 0;
 
 /**
  * Every API interaction runs through this queue, so at most one request is in
@@ -98,11 +100,16 @@ function readError(body: unknown, status: number): string {
 
 async function refresh(): Promise<void> {
   state.simulation = await apiGet<SimulationStateDto>("/api/simulation/state");
+  if (state.simulation.eventCount < state.nextSeq) {
+    state.events = [];
+    state.nextSeq = 0;
+  }
   const events = await apiGet<EventsDto>(
     `/api/simulation/events?sinceSeq=${String(state.nextSeq)}`,
   );
   state.events = [...state.events, ...events.events];
   state.nextSeq = events.nextSeq;
+  if (!canPlay()) stopPlayback();
   render();
 }
 
@@ -119,6 +126,7 @@ async function withErrorHandling(action: () => Promise<void>): Promise<void> {
 
 async function startSimulation(): Promise<void> {
   await apiPost<unknown>("/api/simulation/start", {});
+  document.querySelector("#dispatch-form")?.remove();
   await refresh();
 }
 
@@ -132,7 +140,12 @@ async function resetSimulation(): Promise<void> {
   await apiPost<unknown>("/api/simulation/reset", {});
   state.events = [];
   state.nextSeq = 0;
+  document.querySelector("#dispatch-form")?.remove();
   await refresh();
+}
+
+function canPlay(): boolean {
+  return state.simulation?.dispatch?.canPlay ?? (state.simulation?.status === "running");
 }
 
 function scheduleNextTick(): void {
@@ -148,19 +161,24 @@ function scheduleNextTick(): void {
 
 async function runPlaybackTick(): Promise<void> {
   // Playback may have been paused or reset while this timeout was pending.
-  if (!state.playing || state.simulation?.status !== "running") {
+  if (!state.playing || !canPlay()) {
     stopPlayback();
     render();
     return;
   }
 
-  await enqueue(() => advanceOnce(PLAY_DELTA));
+  const generation = playbackGeneration;
+  await enqueue(async () => {
+    if (state.playing && generation === playbackGeneration) await advanceOnce(PLAY_DELTA);
+  });
+  // A new Play after a mid-request pause already owns its own timer.
+  if (generation !== playbackGeneration) return;
 
   // Only now that advance + refresh have fully settled do we consider another
   // tick. An error inside withErrorHandling already called stopPlayback(), and
   // a pause during the request already cleared state.playing, so re-reading
   // both conditions here covers every way the loop can end.
-  if (!state.playing || state.simulation?.status !== "running") {
+  if (!state.playing || !canPlay()) {
     stopPlayback();
     render();
     return;
@@ -170,7 +188,7 @@ async function runPlaybackTick(): Promise<void> {
 }
 
 function startPlayback(): void {
-  if (state.playing || state.simulation?.status !== "running") {
+  if (state.playing || !canPlay()) {
     return;
   }
 
@@ -185,6 +203,7 @@ function stopPlayback(): void {
     playTimer = null;
   }
 
+  playbackGeneration++;
   state.playing = false;
 }
 
@@ -195,27 +214,91 @@ function render(): void {
   }
 
   if (state.scenario === null || state.simulation === null) {
-    root.innerHTML = `<p class="muted">Loading scenario…</p>`;
+    root.innerHTML = `<p role="status">${escapeHtml(state.error ?? "Loading scenario…")}</p>`;
     return;
   }
 
-  const view = buildDashboardView(
-    state.scenario,
-    state.simulation,
-    state.events,
-  );
-
-  root.innerHTML = [
-    renderHeader(view),
-    state.error === null ? "" : `<p class="error">${escapeHtml(state.error)}</p>`,
-    renderControls(view),
-    renderMap(view),
-    renderVehicles(view),
-    renderOrders(view),
-    renderEvents(view),
-  ].join("");
-
+  const view = buildDashboardView(state.scenario, state.simulation, state.events);
+  // Keep the command form mounted while the clock ticks. Never replace a draft
+  // or silently change the selected order as another one is delivered.
+  if (!root.querySelector("#top")) {
+    root.innerHTML = `<div id="top"></div><div id="errors" role="alert"></div>
+      <div class="workspace"><section id="network" class="panel"></section>
+      <aside class="panel" id="dispatch"><h2>Dispatch event</h2>
+        <div id="editor"></div><div id="decision" aria-live="polite"></div></aside></div>
+      <div id="fleet"></div><div class="records"><div id="orders"></div><div id="history"></div></div>`;
+  }
+  document.querySelector("#top")!.innerHTML = renderHeader(view) + renderControls(view);
+  document.querySelector("#errors")!.innerHTML = state.error ? `<p class="error">${escapeHtml(state.error)}</p>` : "";
+  document.querySelector("#network")!.innerHTML = renderNetwork(view, state.scenario, state.simulation);
+  document.querySelector("#fleet")!.innerHTML = renderVehicles(view);
+  document.querySelector("#orders")!.innerHTML = renderOrders(view);
+  const history = document.querySelector("#history")!;
+  const scroll = history.querySelector(".scroll")?.scrollTop ?? 0;
+  history.innerHTML = renderEvents(view);
+  history.querySelector(".scroll")!.scrollTop = scroll;
+  document.querySelector(".workspace")!.classList.toggle("legacy", !state.simulation.dispatch);
+  if (state.simulation.dispatch) updateDispatch(view);
   bindControls();
+}
+
+function updateDispatch(view: DashboardView): void {
+  const live = state.simulation!.dispatch!;
+  const editor = document.querySelector("#editor")!;
+  if (!editor.querySelector("form")) {
+    editor.innerHTML = eventForm();
+    const form = editor.querySelector("form")!;
+    form.querySelector("select")!.addEventListener("change", () => updateFields(true));
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const values = new FormData(form);
+      form.querySelector("button")!.disabled = true;
+      void enqueue(async () => {
+        await apiPost("/api/simulation/events", commandPayload(values));
+        await refresh();
+        updateFields(true);
+      });
+    });
+  }
+  updateFields(false);
+  const latest = view.events.findLast((e) => e.source === "decision");
+  const command = latest && view.events.findLast((e) => e.seq < latest.seq && e.source === "operator");
+  const blocked = view.vehicles.filter((v) => v.phase === "blocked");
+  const hint = view.canStart ? "Start the simulation to apply an event."
+    : view.isCompleted ? "Run closed. Reset to start again."
+    : blocked.length ? "Blocked: " + blocked.map((v) => v.vehicleId).join(", ") + ". Reopen a road to resume."
+    : live.nextWakeUp !== null ? "Next dispatch check at t=" + live.nextWakeUp + " min."
+    : view.canClose ? "No trips in motion. Add work or finish the run." : "";
+  document.querySelector("#decision")!.innerHTML = `
+    ${hint ? `<p class="notice">${escapeHtml(hint)}</p>` : ""}
+    ${latest ? `<div class="result"><h2>Latest decision · t=${latest.simTime}</h2>
+      ${command && command.simTime === latest.simTime ? `<strong>${escapeHtml(command.type.replaceAll("_", " ") + " · " + command.detail)}</strong>` : ""}
+      <p>${escapeHtml(latest.detail)}</p></div>` : ""}`;
+}
+
+function updateFields(rebuild: boolean): void {
+  const form = document.querySelector<HTMLFormElement>("#dispatch-form");
+  if (!form || !state.scenario || !state.simulation?.dispatch) return;
+  const type = form.querySelector("select")!.value;
+  const fields = form.querySelector<HTMLElement>("#fields")!;
+  if (rebuild || !fields.children.length) {
+    fields.innerHTML = commandFields(type, state.scenario, state.simulation);
+  } else if (type !== "order_created") {
+    const next = document.createElement("div");
+    next.innerHTML = commandFields(type, state.scenario, state.simulation);
+    const before = fields.querySelector("select")!;
+    const after = next.querySelector("select")!;
+    if (before.innerHTML !== after.innerHTML) {
+      const selected = before.value;
+      before.innerHTML = after.innerHTML;
+      if (selected) before.value = selected;
+    }
+  }
+  const running = state.simulation.status === "running";
+  for (const el of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")) el.disabled = !running;
+  const target = fields.querySelector("select");
+  form.querySelector("button")!.disabled = !running || !target?.value;
+  if (target) target.onchange = () => updateFields(false);
 }
 
 function renderHeader(view: DashboardView): string {
@@ -228,13 +311,13 @@ function renderHeader(view: DashboardView): string {
   return `
     <header class="header">
       <div>
-        <h1>FleetSync</h1>
+        <h1><span class="mark" aria-hidden="true"></span>FleetSync</h1>
         <p class="muted">${escapeHtml(view.scenarioName)}</p>
       </div>
       <div class="header-status">
-        <span class="${statusClass}">${escapeHtml(view.statusLabel)}</span>
-        <span class="sim-time">t = ${String(view.simTime)}</span>
-        <span class="muted">${String(view.deliveredCount)}/${String(view.orderCount)} delivered</span>
+        <span class="${statusClass}">${view.canAdvance ? state.playing ? "Playing" : "Paused" : escapeHtml(view.statusLabel)}</span>
+        <span class="sim-time">t = ${String(view.simTime)} min</span>
+        <span class="muted">${view.deliveredCount}/${view.orderCount} delivered${view.cancelledCount ? " · " + view.cancelledCount + " cancelled" : ""}</span>
       </div>
     </header>`;
 }
@@ -244,70 +327,33 @@ function renderControls(view: DashboardView): string {
   // with the loop's own advance.
   return `
     <section class="controls">
-      <button id="btn-start" ${view.canStart ? "" : "disabled"}>Start</button>
+      <button class="primary" id="btn-start" ${view.canStart ? "" : "disabled"}>Start</button>
       <button id="btn-step" ${view.canAdvance && !state.playing ? "" : "disabled"}>Advance +1</button>
-      <button id="btn-play" ${view.canAdvance && !state.playing ? "" : "disabled"}>Play</button>
+      <button id="btn-play" ${view.canPlay && !state.playing ? "" : "disabled"}>Play</button>
       <button id="btn-pause" ${state.playing ? "" : "disabled"}>Pause</button>
+      ${state.simulation?.dispatch ? `<button id="btn-close" ${view.canClose ? "" : "disabled"}>Finish run</button>` : ""}
       <button id="btn-reset">Reset</button>
-    </section>`;
-}
-
-function renderMap(view: DashboardView): string {
-  const edges = view.vehicles
-    .flatMap((vehicle) => vehicle.chain)
-    .map((stop) => stop.nodeId);
-
-  const nodes = view.layout
-    .map((node) => {
-      const isVisited = edges.includes(node.id);
-      const radius = node.isDepot ? 11 : 8;
-      const className = node.isDepot
-        ? "map-node map-depot"
-        : isVisited
-          ? "map-node map-stop"
-          : "map-node";
-
-      return `
-        <circle cx="${String(node.x)}" cy="${String(node.y)}" r="${String(radius)}" class="${className}" />
-        <text x="${String(node.x)}" y="${String(node.y - radius - 6)}" class="map-label">${escapeHtml(node.id)}</text>`;
-    })
-    .join("");
-
-  const markers = view.markers
-    .map(
-      (marker) => `
-        <circle cx="${String(marker.x)}" cy="${String(marker.y)}" r="7" class="map-vehicle" />
-        <text x="${String(marker.x + 11)}" y="${String(marker.y + 4)}" class="map-vehicle-label">${escapeHtml(marker.vehicleId)}</text>`,
-    )
-    .join("");
-
-  return `
-    <section class="panel">
-      <h2>Network</h2>
-      <svg viewBox="0 0 ${String(LAYOUT_WIDTH)} ${String(LAYOUT_HEIGHT)}" class="map" role="img" aria-label="Fleet network">
-        ${nodes}
-        ${markers}
-      </svg>
     </section>`;
 }
 
 function renderVehicles(view: DashboardView): string {
   const cards = view.vehicles
     .map(
-      (vehicle) => `
-      <article class="card">
+      (vehicle, index) => `
+      <article class="card" style="--route:${vehicleColour(index)}">
         <div class="card-head">
           <strong>${escapeHtml(vehicle.vehicleId)}</strong>
           <span class="badge">${escapeHtml(vehicle.phaseLabel)}</span>
         </div>
         <dl>
-          <div><dt>Route</dt><dd>${escapeHtml(vehicle.routeId)}</dd></div>
+          <div><dt>Route</dt><dd>${vehicle.trip ? escapeHtml(vehicle.routeId) + " · rev " + vehicle.version : "—"}</dd></div>
+          <div><dt>Trip</dt><dd>${vehicle.trip || "—"}</dd></div>
           <div><dt>Location</dt><dd>${escapeHtml(vehicle.locationLabel)}</dd></div>
           <div><dt>Edge progress</dt><dd>${String(vehicle.edgeProgressPercent)}%</dd></div>
           <div><dt>Travel time</dt><dd>${String(vehicle.totalTravelTime)} / ${String(vehicle.routeTravelTime)}</dd></div>
           <div><dt>Served</dt><dd>${vehicle.servedOrderIds.length === 0 ? "—" : escapeHtml(vehicle.servedOrderIds.join(", "))}</dd></div>
         </dl>
-        <div class="progress"><div class="progress-fill" style="width:${String(vehicle.routeProgressPercent)}%"></div></div>
+        <div class="progress"><div class="progress-fill" style="width:${Math.min(100, vehicle.routeProgressPercent)}%"></div></div>
         <ol class="chain">
           ${vehicle.chain
             .map(
@@ -330,7 +376,10 @@ function renderOrders(view: DashboardView): string {
       <tr class="${order.delivered ? "row-done" : ""}">
         <td>${escapeHtml(order.orderId)}</td>
         <td>${escapeHtml(order.nodeId)}</td>
+        <td>${order.demand}</td>
         <td>${escapeHtml(order.assignedTo)}</td>
+        <td>${escapeHtml(order.windowLabel)}</td>
+        <td>${escapeHtml(order.timing)}</td>
         <td>${escapeHtml(order.statusLabel)}</td>
       </tr>`,
     )
@@ -339,11 +388,20 @@ function renderOrders(view: DashboardView): string {
   return `
     <section class="panel">
       <h2>Orders</h2>
-      <table>
-        <thead><tr><th>Order</th><th>Node</th><th>Route</th><th>Status</th></tr></thead>
+      ${renderPools()}
+      <div class="scroll"><table>
+        <thead><tr><th>Order</th><th>Node</th><th>Qty</th><th>Route</th><th>Window</th><th>Timing</th><th>Status</th></tr></thead>
         <tbody>${rows}</tbody>
-      </table>
+      </table></div>
     </section>`;
+}
+
+function renderPools(): string {
+  const live = state.simulation?.dispatch;
+  if (!live) return "";
+  return `<div class="pools"><span>Unassigned · ${escapeHtml(live.unassignedOrders.join(", ") || "0")}</span>
+    <span>Held unreachable · ${escapeHtml(live.unreachableOrders.map((o) => o.orderId).join(", ") || "0")}</span>
+    ${live.noDepotPathOrderIds.length ? `<span class="road-alert">No depot round trip · ${escapeHtml(live.noDepotPathOrderIds.join(", "))}</span>` : ""}</div>`;
 }
 
 function renderEvents(view: DashboardView): string {
@@ -354,7 +412,8 @@ function renderEvents(view: DashboardView): string {
       <tr>
         <td>${String(event.seq)}</td>
         <td>${String(event.simTime)}</td>
-        <td><code>${escapeHtml(event.type)}</code></td>
+        <td><span class="source ${event.source ?? "system"}">${event.source ?? "system"}</span>
+          <div>${escapeHtml(event.type.replaceAll("_", " "))}</div></td>
         <td>${escapeHtml(event.detail)}</td>
       </tr>`,
     )
@@ -388,6 +447,16 @@ function bindControls(): void {
     void enqueue(resetSimulation);
   });
 
+  bind("#btn-close", () => {
+    const live = state.simulation?.dispatch;
+    if (live && (live.unassignedOrders.length || live.brokenVehicleIds.length || live.unreachableOrders.length)
+        && !window.confirm("Finish with unresolved orders or broken vehicles?")) return;
+    void enqueue(async () => {
+      await apiPost("/api/simulation/close", {});
+      await refresh();
+    });
+  });
+
   bind("#btn-play", () => {
     startPlayback();
   });
@@ -403,14 +472,6 @@ function bind(selector: string, handler: () => void): void {
   if (element instanceof HTMLButtonElement) {
     element.addEventListener("click", handler);
   }
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 void enqueue(async () => {

@@ -24,6 +24,7 @@ const ROUTES = {
     "/api/simulation/state",
   events:
     "/api/simulation/events",
+  close: "/api/simulation/close",
   start:
     "/api/simulation/start",
   advance:
@@ -101,7 +102,14 @@ function route(
           service.getState(),
       };
 
+    case ROUTES.close:
+      requireMethod(method, "POST");
+      return { status: 200, body: service.close() };
+
     case ROUTES.events:
+      if (method === "POST") {
+        return { status: 200, body: service.sendEvent(request.body) };
+      }
       requireMethod(
         method,
         "GET",
