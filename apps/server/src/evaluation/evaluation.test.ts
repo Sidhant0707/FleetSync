@@ -446,6 +446,97 @@ describe("S4_new_orders (M10)", () => {
   });
 });
 
+describe("S3_breakdown_return and next trips (M11)", () => {
+  it("repairs the same vehicle at 50% of the makespan", () => {
+    for (const seed of [1, 2, 3]) {
+      const instance = generateInstance("B", seed);
+      const baseline = runBaseline(instance);
+      const [broken, repaired, ...rest] = buildScenario("S3_breakdown_return", instance, baseline);
+      expect(rest).toEqual([]);
+      if (broken?.type !== "vehicle_broken_down" || repaired?.type !== "vehicle_available") throw new Error("wrong events");
+      expect(repaired.vehicleId).toBe(broken.vehicleId);
+      expect([broken.effectiveTime, repaired.effectiveTime]).toEqual([
+        Math.max(1, Math.round(baseline.makespan * 0.25)), Math.round(baseline.makespan * 0.5),
+      ]);
+      expect([...baseline.servedAt].some(([o, t]) => baseline.servedBy.get(o) === broken.vehicleId && t > broken.effectiveTime)).toBe(true);
+    }
+  });
+
+  it("a repaired vehicle saves every order in every strategy; without re-planning it takes the whole delay", () => {
+    for (const [tier, seed] of [["A", 1], ["A", 2], ["A", 3], ["A", 4], ["B", 1], ["B", 2], ["B", 3]] as const) {
+      const instance = generateInstance(tier, seed);
+      const all = instance.orders.length;
+      const baseline = runBaseline(instance);
+      const events = buildScenario("S3_breakdown_return", instance, baseline);
+      const options = { horizon: baseline.makespan * 6 };
+      const quiet = runStrategy("static_only", instance, [], options);
+      const run = (s: (typeof STRATEGIES)[number]): ReturnType<typeof runStrategy> => runStrategy(s, instance, events, options);
+      const resumed = run("static_only");
+      // Same roads, same stops in the same order, only later: every order it
+      // had left comes exactly the length of the breakdown later.
+      const delay = (events[1]?.effectiveTime ?? 0) - (events[0]?.effectiveTime ?? 0);
+      expect(resumed.deliveryTimeTotal).toBeCloseTo(quiet.deliveryTimeTotal + delay * resumed.releasedOrders, 6);
+      expect(resumed).toMatchObject({
+        delivered: all, returnedVehicles: 1, brokenVehicles: 0, totalTravelTime: quiet.totalTravelTime, invariantViolations: 0, completed: true, affectingEvents: 2,
+      });
+      for (const s of ["cold", "fleetsync", "fleetsync_reassign", "fleetsync_full", "fleetsync_multitrip"] as const) {
+        expect(run(s)).toMatchObject({ delivered: all, returnedVehicles: 1, unassignedOrders: 0, invariantViolations: 0, completed: true });
+      }
+    }
+  });
+
+  it("the multi-trip arm serves later what the full arm leaves behind, and never less", () => {
+    let more = 0;
+    for (const scenario of ["S3_breakdown", "S4_new_orders"] as const) {
+      for (const seed of [1, 2, 3, 4, 5, 6]) {
+        const instance = generateInstance("A", seed);
+        const baseline = runBaseline(instance);
+        const events = buildScenario(scenario, instance, baseline);
+        const options = { horizon: baseline.makespan * 6 };
+        const full = runStrategy("fleetsync_full", instance, events, options);
+        const trips = runStrategy("fleetsync_multitrip", instance, events, options);
+        expect(trips).toMatchObject({ delivered: trips.totalOrders, unassignedOrders: 0, invariantViolations: 0, completed: true });
+        expect(trips.vehiclesUsed).toBeLessThanOrEqual(full.vehiclesUsed);
+        if (full.unassignedOrders > 0) {
+          more += 1;
+          expect(trips.nextTrips).toBeGreaterThan(0);
+          // A later order may also join a vehicle that is already on its next trip.
+          expect(trips.poolInsertions + trips.nextTripOrders).toBeGreaterThanOrEqual(full.poolInsertions + full.unassignedOrders);
+          expect(trips.totalTravelTime).toBeGreaterThan(full.totalTravelTime);
+          // Every order of a new trip is an added stop, also between events.
+          expect(trips.stopChurn).toBeGreaterThan(full.stopChurn);
+        } else {
+          const { latencyMeanMs: _a, latencyMaxMs: _b, latenciesMs: _c, strategy: _d, makespan: _e, ...a } = full;
+          const { latencyMeanMs: _f, latencyMaxMs: _g, latenciesMs: _h, strategy: _i, makespan: _j, ...b } = trips;
+          expect(b).toEqual(a);
+        }
+      }
+    }
+    expect(more).toBeGreaterThan(0);
+  });
+
+  it("stop churn counts every order that was given to a vehicle, also between events", () => {
+    // Vehicles with exactly the room their route needs: every new order has to
+    // wait for one to get home, and more orders come while others are waiting.
+    let trips = 0;
+    for (const seed of [1, 2, 3, 4, 5]) {
+      const base = generateInstance("B", seed);
+      const load = (vehicleId: string): number =>
+        base.staticRoutes
+          .filter((r) => r.vehicleId === vehicleId)
+          .flatMap((r) => r.stops)
+          .reduce((sum, s) => sum + (base.orders.find((o) => o.id === s.orderId)?.demand ?? 0), 0);
+      const instance = { ...base, vehicles: base.vehicles.map((v) => ({ ...v, capacity: load(v.id) })) };
+      const baseline = runBaseline(instance);
+      const m = runStrategy("fleetsync_multitrip", instance, buildScenario("S4_new_orders", instance, baseline), { horizon: baseline.makespan * 6 });
+      expect(m).toMatchObject({ createdDelivered: 4, unassignedOrders: 0, invariantViolations: 0 });
+      expect(m.stopChurn).toBe(m.poolInsertions + m.dispatchedOrders + m.nextTripOrders);
+      trips += m.nextTrips;
+    }
+    expect(trips).toBeGreaterThan(5);
+  });
+});
+
 describe("churnBetween", () => {
   const m = (entries: Record<string, string[]>): Map<string, string[]> => new Map(Object.entries(entries));
 
@@ -461,9 +552,9 @@ describe("churnBetween", () => {
 
 describe("benchmark report", () => {
   it("runs a small grid and renders CSV and markdown", () => {
-    const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S3_breakdown", "S4_new_orders"] as const, seeds: [1, 2], strategies: STRATEGIES };
+    const config = { tiers: ["A"] as const, scenarios: ["S1_none", "S3_breakdown", "S4_new_orders", "S3_breakdown_return"] as const, seeds: [1, 2], strategies: STRATEGIES };
     const rows = runBenchmark(config);
-    expect(rows).toHaveLength(3 * 2 * STRATEGIES.length);
+    expect(rows).toHaveLength(4 * 2 * STRATEGIES.length);
     const csv = toCsv(rows).trim().split("\n");
     expect(csv[0]).toBe(CSV_COLUMNS.join(","));
     expect(csv).toHaveLength(rows.length + 1);
@@ -479,6 +570,10 @@ describe("benchmark report", () => {
     expect(md).toContain("new orders = 4; delivered/left unassigned/vehicles sent out/mean time to delivery: static_only 0/4/0/N/A, cold ");
     expect(md).toContain("| Product policies (M10) |");
     expect(md).toContain("Paired by seed (full - keep)");
+    expect(md).toContain("### S3_breakdown_return");
+    expect(md).toContain("broken-down vehicles = 2 (repaired later: 2); orders released/reassigned/left unassigned: static_only ");
+    expect(md).toContain("| Next trips (M11) |");
+    expect(md).toContain("Paired by seed (multitrip - keep)");
   });
 
   it("fleetsync_reassign sends an isolated stop to the pool instead of keeping it (M8.5)", () => {
@@ -511,15 +606,19 @@ describe("benchmark report", () => {
           const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
           expect(m.committedPreserved).toBe(m.committedChecked);
           const reacts = strategy !== "naive" && strategy !== "static_only";
-          const placed = m.poolInsertions + m.dispatchedOrders;
+          const breakdown = scenario === "S3_breakdown" || scenario === "S3_breakdown_return";
+          const placed = m.poolInsertions + m.dispatchedOrders + m.returnedOrders + m.nextTripOrders;
           if (scenario === "S4_new_orders") {
             // A new order had no vehicle before, so nothing is "reassigned".
             expect(m).toMatchObject({ reassignedOrders: 0, releasedOrders: 0, unassignedOrders: m.createdOrders - placed });
             if (!reacts) expect(placed).toBe(0);
-          } else if (strategy === "fleetsync_reassign" || strategy === "fleetsync_full" || (scenario === "S3_breakdown" && reacts)) {
+          } else if (["fleetsync_reassign", "fleetsync_full", "fleetsync_multitrip"].includes(strategy) || (breakdown && reacts)) {
             // An order changes vehicle only by a release, then an insertion or a dispatch.
             expect(m.reassignedOrders).toBeLessThanOrEqual(placed);
             expect(placed).toBeLessThanOrEqual(m.releasedOrders);
+          } else if (scenario === "S3_breakdown_return") {
+            // No re-planning: a repaired vehicle resumes with exactly what it left.
+            expect(m).toMatchObject({ poolInsertions: 0, returnedOrders: m.releasedOrders, unassignedOrders: 0, delivered: m.totalOrders });
           } else if (scenario === "S3_breakdown") {
             // No reaction: every order the broken vehicle left is lost.
             expect(m).toMatchObject({ reassignedOrders: 0, poolInsertions: 0, unassignedOrders: m.releasedOrders });
@@ -527,8 +626,14 @@ describe("benchmark report", () => {
             expect(m.reassignedOrders).toBe(0);
             expect(m.unassignedOrders + m.releasedOrders + m.poolInsertions).toBe(0);
           }
-          if (strategy !== "fleetsync_full") {
+          if (strategy !== "fleetsync_full" && strategy !== "fleetsync_multitrip") {
             expect(m.dispatchedVehicles + m.dispatchedOrders).toBe(0);
+          }
+          if (strategy !== "fleetsync_multitrip") {
+            expect(m.nextTrips + m.nextTripOrders).toBe(0);
+          }
+          if (scenario !== "S3_breakdown_return") {
+            expect(m.returnedVehicles + m.returnedOrders).toBe(0);
           }
           if (scenario !== "S4_new_orders") {
             expect(m.createdOrders + m.createdDelivered + m.createdWaitTotal).toBe(0);

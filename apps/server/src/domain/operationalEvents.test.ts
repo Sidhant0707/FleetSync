@@ -125,6 +125,12 @@ const VALID_EVENTS: Readonly<Record<OperationalEventType, OperationalEvent>> = {
     effectiveTime: 6,
     vehicleId: "v-idle",
   },
+  vehicle_available: {
+    id: "ev-available",
+    type: "vehicle_available",
+    effectiveTime: 6,
+    vehicleId: "v-broken",
+  },
 };
 
 function expectRejected(
@@ -411,6 +417,22 @@ describe("vehicle_broken_down", () => {
   it("is a no-op for an already-broken-down vehicle", () => {
     expectAccepted(
       { ...VALID_EVENTS.vehicle_broken_down, vehicleId: "v-broken" } as OperationalEvent,
+      true,
+    );
+  });
+});
+
+describe("vehicle_available (M11)", () => {
+  it("rejects an unknown vehicle", () => {
+    expectRejected(
+      { ...VALID_EVENTS.vehicle_available, vehicleId: "v-nope" } as OperationalEvent,
+      "UNKNOWN_VEHICLE",
+    );
+  });
+
+  it("is a no-op for a vehicle that is not broken down", () => {
+    expectAccepted(
+      { ...VALID_EVENTS.vehicle_available, vehicleId: "v-idle" } as OperationalEvent,
       true,
     );
   });

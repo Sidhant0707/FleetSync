@@ -12,6 +12,7 @@ import {
   OperationalEventProcessor,
   type OperationalEventProcessingResult,
 } from "./operationalEventProcessor.js";
+import { planReturn } from "./returnPlanner.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import {
   planRouteRepairs,
@@ -24,6 +25,7 @@ import type {
   StopServiceCancellationFailureReason,
   VehicleBreakdownFailureReason,
   VehicleDispatchFailureReason,
+  VehicleReturnFailureReason,
 } from "./simulation.js";
 import type { SimulationEvent } from "./simulationEvents.js";
 import type { Order, Vehicle } from "./types.js";
@@ -106,9 +108,26 @@ import type { Order, Vehicle } from "./types.js";
  * insertion pass could not place on any vehicle on the road are given to
  * vehicles that never left the depot (planDispatch, engine dispatchVehicle),
  * one vehicle at a time, all its orders planned together, until no parked
- * vehicle can take any. Vehicles already on the road always come first. A
- * vehicle that completed its route or broke down is never sent out again.
- * With the default "hold" parked vehicles stay parked, as before.
+ * vehicle can take any. Vehicles already on the road always come first. With
+ * the default "hold" parked vehicles stay parked, as before.
+ *
+ * Next trips (M11): with homeVehicles "next_trip", a vehicle that is back at
+ * the depot may leave again with waiting orders, under the same rules, on a
+ * route of its own and with its whole capacity. Three things follow:
+ *   - A vehicle that gets home between two events goes at once: advanceTo (and
+ *     handle, on its way to an event) stops at every return while orders wait.
+ *   - The simulation no longer ends when everybody is home, because work may
+ *     still come: it runs until close() is called.
+ *   - UNREACHABLE orders that a home vehicle still holds go back to the pool.
+ * With the default "stay" a vehicle makes one trip, as before.
+ *
+ * Returning to service (M11): an applied vehicle_available repairs a vehicle
+ * where it broke down. After the insertion pass has offered the waiting orders
+ * to the vehicles on the road, it takes what fits of the rest and drives on
+ * (planReturn, engine returnToService), all in one plan, before it moves. If
+ * no open road leads home it stays out of service and is retried after every
+ * later applied event. A vehicle that broke down at the depot is simply
+ * available there again. This does not depend on any policy.
  *
  * PRODUCT_POLICIES is the configuration meant for real use; the defaults are
  * the earlier behaviour, which the older benchmark rows were measured with.
@@ -139,15 +158,23 @@ export interface OperationalEventOrchestratorOptions {
    * never left the depot are sent out for them.
    */
   readonly reserveVehicles?: ReserveVehiclePolicy;
+  /**
+   * What a vehicle does when it is back at the depot (M11). "stay" (default):
+   * its run is over. "next_trip": it can be sent out again; the simulation
+   * then runs until `close` is called.
+   */
+  readonly homeVehicles?: HomeVehiclePolicy;
 }
 
 export type UnreachablePolicy = "keep_with_vehicle" | "reassign";
 export type ReserveVehiclePolicy = "hold" | "dispatch";
+export type HomeVehiclePolicy = "stay" | "next_trip";
 
-/** The policies FleetSync is meant to run with (M10). */
+/** The policies FleetSync is meant to run with (M10, next trips M11). */
 export const PRODUCT_POLICIES = Object.freeze({
   unreachablePolicy: "reassign",
   reserveVehicles: "dispatch",
+  homeVehicles: "next_trip",
 } as const);
 
 /**
@@ -180,7 +207,17 @@ export type AssignmentOutcome =
       readonly delta: number;
     }
   | {
-      /** A parked vehicle was sent out for it, with every order listed so. */
+      /** A repaired vehicle took it along when it continued (M11). */
+      readonly orderId: string;
+      readonly kind: "taken_on_return";
+      readonly vehicleId: string;
+      readonly routeId: string;
+    }
+  | {
+      /**
+       * A vehicle was sent out of the depot for it, with every order listed
+       * so: a parked one (M10) or one on its next trip (M11).
+       */
       readonly orderId: string;
       readonly kind: "dispatched";
       readonly vehicleId: string;
@@ -198,7 +235,8 @@ export type AssignmentOutcome =
         | "INCONSISTENT_INPUT"
         | "ORDER_NOT_UNASSIGNED"
         | RouteReplacementFailureReason
-        | VehicleDispatchFailureReason;
+        | VehicleDispatchFailureReason
+        | VehicleReturnFailureReason;
       readonly detail: string;
     };
 
@@ -330,7 +368,11 @@ export type BreakdownOutcome =
       readonly vehicleId: string;
       /** Nothing to stop. Held orders of a completed vehicle are released. */
       readonly kind: "not_active";
-      readonly reason: "NO_ROUTE" | "ROUTE_COMPLETED";
+      readonly reason:
+        | "NO_ROUTE"
+        | "ROUTE_COMPLETED"
+        /** Repaired (M11), but it could not get home yet: still out of service. */
+        | "NOT_BACK_YET";
       readonly releasedOrders: readonly string[];
     }
   | {
@@ -338,6 +380,45 @@ export type BreakdownOutcome =
       /** The engine refused (a bug guard); nothing was released. */
       readonly kind: "failed";
       readonly reason: VehicleBreakdownFailureReason;
+      readonly detail: string;
+    };
+
+/** What became of a repaired vehicle (M11). */
+export type VehicleReturnOutcome =
+  | {
+      readonly vehicleId: string;
+      /** It continues from where it stood: on `edgeId`, or at `nodeId`. */
+      readonly kind: "resumed";
+      readonly routeId: string;
+      readonly fromVersion: number;
+      readonly toVersion: number;
+      readonly edgeId: string | null;
+      readonly nodeId: string | null;
+      /** Waiting orders it took, in visiting order. */
+      readonly takenOrders: readonly string[];
+    }
+  | {
+      readonly vehicleId: string;
+      /** It is at the depot; whether it goes out is up to the policies. */
+      readonly kind: "at_depot";
+      readonly reason: "NO_ROUTE" | "ROUTE_COMPLETED";
+    }
+  | {
+      readonly vehicleId: string;
+      /** No open road leads from `nodeId` to the depot; retried later. */
+      readonly kind: "waiting_for_road";
+      readonly nodeId: string;
+    }
+  | {
+      readonly vehicleId: string;
+      /** The simulation ended at this very instant; see `keepOpen`. */
+      readonly kind: "too_late";
+    }
+  | {
+      readonly vehicleId: string;
+      /** The engine refused (a bug guard). */
+      readonly kind: "failed";
+      readonly reason: "INCONSISTENT_INPUT" | VehicleReturnFailureReason;
       readonly detail: string;
     };
 
@@ -415,6 +496,18 @@ export type RepairReport =
       readonly simulationEvents: readonly SimulationEvent[];
     }
   | {
+      /** vehicle_available (M11): how the vehicle continues. */
+      readonly status: "vehicle_return";
+      readonly vehicleReturn: VehicleReturnOutcome;
+      /** UNREACHABLE pool after this event, sorted by orderId. */
+      readonly unreachableOrders: readonly UnreachableOrder[];
+      readonly assignments: readonly AssignmentOutcome[];
+      /** Unassigned pool after this event, sorted. */
+      readonly unassignedOrders: readonly string[];
+      readonly invariants: FleetInvariantReport;
+      readonly simulationEvents: readonly SimulationEvent[];
+    }
+  | {
       /** order_created (M10): where the new order went. */
       readonly status: "new_order";
       readonly newOrder: NewOrderOutcome;
@@ -438,6 +531,26 @@ export interface OrchestratedEventResult {
   readonly processing: OperationalEventProcessingResult;
   /** Null unless the event was applied. */
   readonly repair: RepairReport | null;
+  /**
+   * What happened on the way to this event, before it was applied (M11):
+   * orders that left with a vehicle on its next trip (`dispatched`), and
+   * UNREACHABLE ones a vehicle gave back at the depot (`released`). Always
+   * empty with homeVehicles "stay".
+   */
+  readonly departures: readonly AssignmentOutcome[];
+  /**
+   * Vehicles repaired by an EARLIER event that this event let back into
+   * service, or that still cannot get home (M11).
+   */
+  readonly delayedReturns: readonly VehicleReturnOutcome[];
+}
+
+export interface OrchestratedAdvanceResult {
+  readonly simulationEvents: readonly SimulationEvent[];
+  /** As in OrchestratedEventResult. */
+  readonly departures: readonly AssignmentOutcome[];
+  /** Unassigned pool at the end, sorted. */
+  readonly unassignedOrders: readonly string[];
 }
 
 export class OperationalEventOrchestrator {
@@ -451,6 +564,12 @@ export class OperationalEventOrchestrator {
   readonly #unassigned = new Set<string>();
   readonly #policy: UnreachablePolicy;
   readonly #reserve: ReserveVehiclePolicy;
+  readonly #home: HomeVehiclePolicy;
+  /** Repaired (M11), but still where they broke down: no open way home. */
+  readonly #awaitingReturn = new Set<string>();
+  /** Collected during the current call, see OrchestratedEventResult. */
+  #departures: AssignmentOutcome[] = [];
+  #returns: VehicleReturnOutcome[] = [];
 
   constructor(options: OperationalEventOrchestratorOptions) {
     if (options.engine.closedEdgePolicy !== "block") {
@@ -462,9 +581,19 @@ export class OperationalEventOrchestrator {
     this.#engine = options.engine;
     this.#graph = options.graph;
     this.#vehicles = Object.freeze([...options.vehicles]);
-    this.#processor = new OperationalEventProcessor(options);
+    this.#processor = new OperationalEventProcessor({
+      engine: options.engine,
+      graph: options.graph,
+      orders: options.orders,
+      vehicles: options.vehicles,
+      advance: (targetTime) => this.#advance(targetTime),
+    });
     this.#policy = options.unreachablePolicy ?? "keep_with_vehicle";
     this.#reserve = options.reserveVehicles ?? "hold";
+    this.#home = options.homeVehicles ?? "stay";
+    if (this.#home === "next_trip") {
+      this.#engine.keepOpen();
+    }
     // Every registered order on no initial route starts in the pool.
     for (const entry of this.#engine.getOrderAssignments()) {
       if (entry.state === "unassigned") {
@@ -499,32 +628,70 @@ export class OperationalEventOrchestrator {
     });
   }
 
-  /** Vehicles known to the processor; a broken-down one reads `broken_down`. */
+  /**
+   * Vehicles known to the processor; a broken-down one reads `broken_down`,
+   * also when it is repaired but cannot get home yet (M11).
+   */
   getVehicles(): readonly Vehicle[] {
-    return this.#processor.getVehicles();
+    const vehicles = this.#processor.getVehicles();
+    return this.#awaitingReturn.size === 0
+      ? vehicles
+      : Object.freeze(
+          vehicles.map((v) =>
+            this.#awaitingReturn.has(v.id) ? Object.freeze({ ...v, status: "broken_down" as const }) : v,
+          ),
+        );
+  }
+
+  /**
+   * Advances the simulation (M11). Use this instead of the engine's advanceTo
+   * with homeVehicles "next_trip": while orders wait, every vehicle that gets
+   * home on the way is offered them and leaves again at that instant. With
+   * "stay" it is exactly the engine's advanceTo.
+   */
+  advanceTo(targetTime: number): OrchestratedAdvanceResult {
+    const simulationEvents = this.#advance(targetTime);
+    return Object.freeze({
+      simulationEvents,
+      departures: this.#takeDepartures(),
+      unassignedOrders: this.getUnassignedOrders(),
+    });
+  }
+
+  /**
+   * No further events will come (M11): the simulation ends as soon as nobody
+   * is on the road. Vehicles that get home until then may still leave again.
+   */
+  close(): readonly SimulationEvent[] {
+    return this.#engine.close();
   }
 
   handle(event: OperationalEvent): OrchestratedEventResult {
+    this.#returns = [];
     const processing = this.#processor.process(event);
     if (processing.status !== "applied") {
-      return freezeResult(processing, null);
+      return this.#result(processing, null);
     }
 
     if (event.type === "order_created") {
-      return freezeResult(processing, this.#handleNewOrder(event.orderId));
+      return this.#result(processing, this.#handleNewOrder(event.orderId));
     }
 
     if (event.type === "order_cancelled") {
-      return freezeResult(processing, this.#handleCancellation(event.orderId));
+      return this.#result(processing, this.#handleCancellation(event.orderId));
     }
 
     if (event.type === "vehicle_broken_down") {
-      return freezeResult(processing, this.#handleBreakdown(event.vehicleId));
+      return this.#result(processing, this.#handleBreakdown(event.vehicleId));
+    }
+
+    if (event.type === "vehicle_available") {
+      return this.#result(processing, this.#handleAvailable(event.vehicleId));
     }
 
     const identification = processing.identification;
     if (!identification.ok) {
-      return freezeResult(processing, {
+      return this.#result(processing, {
         status: "failed",
         reason: "IDENTIFICATION_FAILED",
         detail: identification.detail,
@@ -546,7 +713,7 @@ export class OperationalEventOrchestrator {
     });
 
     if (!plan.ok) {
-      return freezeResult(processing, {
+      return this.#result(processing, {
         status: "failed",
         reason: "PLANNING_FAILED",
         detail: plan.detail,
@@ -642,7 +809,7 @@ export class OperationalEventOrchestrator {
 
     const invariants = this.#checkInvariants();
 
-    return freezeResult(processing, {
+    return this.#result(processing, {
       status: "completed",
       outcomes: Object.freeze(outcomes.map((outcome) => Object.freeze(outcome))),
       fallbacks,
@@ -958,6 +1125,93 @@ export class OperationalEventOrchestrator {
     };
   }
 
+  /**
+   * M11: a repaired vehicle. On the road it joins the vehicles awaiting their
+   * return, and the pass at the end of every event lets it continue.
+   */
+  #handleAvailable(vehicleId: string): RepairReport {
+    const simulationEvents: SimulationEvent[] = [];
+    const assignments: AssignmentOutcome[] = [];
+    const state = this.#engine
+      .getRouteProgressSnapshot()
+      .vehicleStates.find((s) => s.vehicleId === vehicleId);
+
+    let vehicleReturn: VehicleReturnOutcome | undefined;
+    if (state === undefined || state.phase === "completed") {
+      const reason = state === undefined ? "NO_ROUTE" : "ROUTE_COMPLETED";
+      vehicleReturn = { vehicleId, kind: "at_depot", reason };
+    } else {
+      this.#awaitingReturn.add(vehicleId);
+    }
+    this.#insertionPass(simulationEvents, assignments);
+
+    // Its own outcome belongs to this report, not to the delayed ones.
+    vehicleReturn ??= this.#returns.find((r) => r.vehicleId === vehicleId);
+    this.#returns = this.#returns.filter((r) => r.vehicleId !== vehicleId);
+    vehicleReturn ??= {
+      vehicleId,
+      kind: "failed",
+      reason: "INCONSISTENT_INPUT",
+      detail: `Vehicle ${vehicleId} was not considered`,
+    };
+
+    return {
+      status: "vehicle_return",
+      vehicleReturn: Object.freeze(vehicleReturn),
+      unreachableOrders: this.getUnreachableOrders(),
+      assignments: Object.freeze(assignments.map((a) => Object.freeze(a))),
+      unassignedOrders: this.getUnassignedOrders(),
+      invariants: this.#checkInvariants(),
+      simulationEvents: Object.freeze(simulationEvents),
+    };
+  }
+
+  /**
+   * M11: advances the engine. While orders wait and home vehicles may leave
+   * again, it stops at every return to the depot and sends vehicles out before
+   * time goes on. Nothing else can change on the way: the pool only grows when
+   * an event is applied, and a vehicle on the road that could not take an order
+   * then cannot take it later without an event either.
+   */
+  #advance(targetTime: number): readonly SimulationEvent[] {
+    const events: SimulationEvent[] = [];
+    while (this.#home === "next_trip" && this.#unassigned.size > 0) {
+      const before = this.#engine.getState();
+      if (before.status !== "running" || before.simTime >= targetTime) {
+        break;
+      }
+      const passed = this.#engine.advanceTo(targetTime, { stopWhenVehicleReturns: true });
+      events.push(...passed);
+      if (!passed.some((event) => event.type === "vehicle.route_completed")) {
+        break; // the target was reached, or nothing moves any more
+      }
+      this.#releaseHeldAtDepot(this.#departures);
+      this.#dispatchPass([...this.#unassigned].sort(compareIds), events, this.#departures);
+      events.push(...this.#engine.completeIfIdle());
+    }
+    events.push(...this.#engine.advanceTo(Math.max(targetTime, this.#engine.getState().simTime)));
+    return Object.freeze(events);
+  }
+
+  /** What left between events; orders that still wait are not news. */
+  #takeDepartures(): readonly AssignmentOutcome[] {
+    const departures = this.#departures.filter((a) => a.kind !== "still_unassigned");
+    this.#departures = [];
+    return Object.freeze(departures.map((a) => Object.freeze(a)));
+  }
+
+  #result(
+    processing: OperationalEventProcessingResult,
+    repair: RepairReport | null,
+  ): OrchestratedEventResult {
+    return Object.freeze({
+      processing,
+      repair: repair === null ? null : Object.freeze(repair),
+      departures: this.#takeDepartures(),
+      delayedReturns: Object.freeze(this.#returns.map((r) => Object.freeze(r))),
+    });
+  }
+
   #stopVehicle(
     vehicleId: string,
     simulationEvents: SimulationEvent[],
@@ -968,6 +1222,10 @@ export class OperationalEventOrchestrator {
     const state = snapshot.vehicleStates.find((s) => s.vehicleId === vehicleId);
     if (route === undefined || state === undefined) {
       return { vehicleId, kind: "not_active", reason: "NO_ROUTE", releasedOrders: NO_ORDERS };
+    }
+    if (this.#awaitingReturn.delete(vehicleId)) {
+      // Repaired, but it never got away: it is simply out of service again.
+      return { vehicleId, kind: "not_active", reason: "NOT_BACK_YET", releasedOrders: NO_ORDERS };
     }
 
     if (state.phase === "completed") {
@@ -1096,10 +1354,16 @@ export class OperationalEventOrchestrator {
    * T3 for every pool order (ascending ID), each planned on a fresh snapshot
    * after the previous one was committed: mode C, else mode B. A refused
    * commit leaves the order in the pool. What no vehicle on the road can take
-   * goes to the parked vehicles, if the policy allows it (M10).
+   * is offered to repaired vehicles (M11), then to the vehicles at the depot,
+   * if the policies allow it (M10, M11).
    */
   #insertionPass(simulationEvents: SimulationEvent[], assignments: AssignmentOutcome[]): void {
-    const waiting: string[] = [];
+    if (this.#home === "next_trip") {
+      this.#releaseHeldAtDepot(assignments);
+    }
+    const mayLeave = this.#reserve === "dispatch" || this.#home === "next_trip";
+    const later = mayLeave || this.#awaitingReturn.size > 0;
+    let waiting: readonly string[] = [];
     for (const orderId of [...this.#unassigned].sort(compareIds)) {
       const input = {
         snapshot: this.#engine.getRouteProgressSnapshot(),
@@ -1133,8 +1397,9 @@ export class OperationalEventOrchestrator {
         }
       }
       if (plan === null) {
-        waiting.push(orderId);
-        if (this.#reserve === "hold") {
+        if (later) {
+          waiting = [...waiting, orderId];
+        } else {
           assignments.push({ orderId, kind: "still_unassigned" });
         }
         continue;
@@ -1163,8 +1428,15 @@ export class OperationalEventOrchestrator {
         delta: plan.delta,
       });
     }
-    if (this.#reserve === "dispatch") {
+    for (const vehicleId of [...this.#awaitingReturn].sort(compareIds)) {
+      waiting = this.#returnVehicle(vehicleId, waiting, simulationEvents, assignments);
+    }
+    if (mayLeave) {
       this.#dispatchPass(waiting, simulationEvents, assignments);
+    } else if (later) {
+      for (const orderId of waiting) {
+        assignments.push({ orderId, kind: "still_unassigned" });
+      }
     }
     // Breakdowns and dispatches leave this to the end of the pass: only now is
     // it known whether any vehicle is still on the road (M10).
@@ -1172,8 +1444,93 @@ export class OperationalEventOrchestrator {
   }
 
   /**
-   * M10: sends parked vehicles out for the given pool orders, one vehicle at a
-   * time on a fresh snapshot, until none can take any of the rest. One engine
+   * M11: lets one repaired vehicle continue with what fits of the waiting
+   * orders, in one engine operation. Returns the orders that still wait. A
+   * vehicle that cannot get home, or was refused, keeps awaiting its return.
+   */
+  #returnVehicle(
+    vehicleId: string,
+    waiting: readonly string[],
+    simulationEvents: SimulationEvent[],
+    assignments: AssignmentOutcome[],
+  ): readonly string[] {
+    if (this.#engine.getState().status !== "running") {
+      this.#returns.push({ vehicleId, kind: "too_late" });
+      return waiting;
+    }
+    const planned = planReturn({
+      snapshot: this.#engine.getRouteProgressSnapshot(),
+      graph: this.#graph,
+      depotNodeId: this.#engine.getState().depotNodeId,
+      orders: this.#processor.getOrders(),
+      vehicles: this.#vehicles,
+      vehicleId,
+      waitingOrderIds: waiting,
+    });
+    if (!planned.ok) {
+      this.#returns.push({ vehicleId, kind: "failed", reason: planned.reason, detail: planned.detail });
+      return waiting;
+    }
+    const plan = planned.plan;
+    if (plan.kind === "no_way_home") {
+      this.#returns.push({ vehicleId, kind: "waiting_for_road", nodeId: plan.nodeId });
+      return waiting;
+    }
+
+    const returned = this.#engine.returnToService({
+      vehicleId,
+      expectedSimTime: plan.expectedSimTime,
+      expectedRoute: plan.expectedRoute,
+      expectedVehicleState: plan.expectedVehicleState,
+      newRoute: plan.route,
+    });
+    if (!returned.ok) {
+      this.#returns.push({ vehicleId, kind: "failed", reason: returned.reason, detail: returned.detail });
+      return waiting;
+    }
+    this.#awaitingReturn.delete(vehicleId);
+    simulationEvents.push(...returned.events);
+    for (const orderId of plan.sequence) {
+      this.#unassigned.delete(orderId);
+      assignments.push({ orderId, kind: "taken_on_return", vehicleId, routeId: plan.route.routeId });
+    }
+    this.#returns.push({
+      vehicleId,
+      kind: "resumed",
+      routeId: plan.route.routeId,
+      fromVersion: plan.expectedRoute.version,
+      toVersion: plan.route.version,
+      edgeId: plan.expectedVehicleState.currentEdgeId,
+      nodeId: plan.expectedVehicleState.currentNodeId,
+      takenOrders: plan.sequence,
+    });
+    const taken = new Set(plan.sequence);
+    return waiting.filter((orderId) => !taken.has(orderId));
+  }
+
+  /**
+   * M11: a vehicle that is home gives back the orders it could not reach. This
+   * has to happen before any vehicle leaves again: a held order still counts
+   * toward the load of the vehicle that holds it.
+   */
+  #releaseHeldAtDepot(assignments: AssignmentOutcome[]): void {
+    const home = new Set(
+      this.#engine
+        .getRouteProgressSnapshot()
+        .vehicleStates.filter((s) => s.phase === "completed")
+        .map((s) => s.vehicleId),
+    );
+    for (const { orderId, vehicleId } of this.getUnreachableOrders()) {
+      if (home.has(vehicleId)) {
+        this.#releaseHeld([orderId], vehicleId, assignments);
+      }
+    }
+  }
+
+  /**
+   * Sends vehicles at the depot out for the given pool orders: parked ones
+   * (M10) and home ones (M11), as the policies allow. One vehicle at a time on
+   * a fresh snapshot, until none can take any of the rest. One engine
    * operation per vehicle; its orders leave the pool only if it succeeded.
    */
   #dispatchPass(
@@ -1192,8 +1549,9 @@ export class OperationalEventOrchestrator {
         graph: this.#graph,
         depotNodeId,
         orders: this.#processor.getOrders(),
-        vehicles: this.#processor.getVehicles(),
+        vehicles: this.getVehicles(),
         waitingOrderIds: waiting,
+        candidates: { parked: this.#reserve === "dispatch", home: this.#home === "next_trip" },
       });
       if (!planned.ok) {
         for (const orderId of waiting) {
@@ -1254,8 +1612,7 @@ export class OperationalEventOrchestrator {
       deliveries: this.#engine.getState().deliveries,
       assignments: this.#engine.getOrderAssignments(),
       brokenDownVehicleIds: new Set(
-        this.#processor
-          .getVehicles()
+        this.getVehicles()
           .filter((vehicle) => vehicle.status === "broken_down")
           .map((vehicle) => vehicle.id),
       ),
@@ -1268,7 +1625,12 @@ const NO_ORDERS: readonly string[] = Object.freeze([]);
 /** Where the insertion pass put the new order. */
 function newOrderOutcome(orderId: string, assignments: readonly AssignmentOutcome[]): NewOrderOutcome {
   for (const outcome of assignments) {
-    if (outcome.orderId === orderId && (outcome.kind === "inserted" || outcome.kind === "dispatched")) {
+    if (
+      outcome.orderId === orderId &&
+      (outcome.kind === "inserted" ||
+        outcome.kind === "dispatched" ||
+        outcome.kind === "taken_on_return")
+    ) {
       return {
         orderId,
         kind: "assigned",
@@ -1278,16 +1640,6 @@ function newOrderOutcome(orderId: string, assignments: readonly AssignmentOutcom
     }
   }
   return { orderId, kind: "waiting" };
-}
-
-function freezeResult(
-  processing: OperationalEventProcessingResult,
-  repair: RepairReport | null,
-): OrchestratedEventResult {
-  return Object.freeze({
-    processing,
-    repair: repair === null ? null : Object.freeze(repair),
-  });
 }
 
 function compareIds(a: string, b: string): number {

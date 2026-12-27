@@ -5,6 +5,7 @@ import {
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute, RouteLeg, RouteLegKind } from "./routeExpansion.js";
 import type {
+  FinishedTrip,
   OrderAssignment,
   OrderDeliveryRecord,
   RouteProgressSnapshot,
@@ -72,6 +73,13 @@ import type { Order, Vehicle } from "./types.js";
  *                     every routed vehicle in it is broken down in the engine
  *                     or had already completed its route.
  *
+ * Trips (M11): `snapshot.finishedTrips` are checked like routes (COMMITMENT,
+ * ROUTE_STRUCTURE, UNIQUE_ASSIGNMENT, CAPACITY) and must be completed; what
+ * they served and skipped stays a location of those orders. A vehicle's
+ * delivery records must equal the served orders of all its trips in order.
+ * CAPACITY holds per trip: an order delivered on an earlier trip does not
+ * count toward the current one.
+ *
  * Broken-down vehicles (M9): the legs such a vehicle never finished are the
  * record of an abandoned plan. Their orders were released, so they are not a
  * location of anything: UNIQUE_ASSIGNMENT, CAPACITY, ORDER_STATUS and
@@ -115,7 +123,8 @@ export interface FleetHazard {
 }
 
 export interface FleetInvariantInput {
-  readonly snapshot: Pick<RouteProgressSnapshot, "routes" | "vehicleStates">;
+  readonly snapshot: Pick<RouteProgressSnapshot, "routes" | "vehicleStates"> &
+    Partial<Pick<RouteProgressSnapshot, "finishedTrips">>;
   readonly graph: RoadGraph;
   readonly orders: readonly Order[];
   readonly vehicles: readonly Vehicle[];
@@ -179,10 +188,18 @@ export function checkFleetInvariants(
     }
     owner.set(orderId, "the unassigned pool");
   }
+  const finishedTrips = snapshot.finishedTrips ?? [];
+  const deliveredEarlier = new Set(
+    finishedTrips.flatMap((trip) => trip.vehicleState.servedOrderIds),
+  );
   const assignedDemand = new Map<string, number>();
   if (input.assignments !== undefined) {
     for (const entry of input.assignments) {
-      if (entry.state === "assigned" && entry.vehicleId !== null) {
+      if (
+        entry.state === "assigned" &&
+        entry.vehicleId !== null &&
+        !deliveredEarlier.has(entry.orderId)
+      ) {
         const order = input.orders.find((o) => o.id === entry.orderId);
         assignedDemand.set(
           entry.vehicleId,
@@ -192,14 +209,24 @@ export function checkFleetInvariants(
     }
   }
 
-  for (const route of routes) {
+  const trips: readonly {
+    readonly route: ExpandedRoute;
+    readonly state: VehicleSimulationState | undefined;
+    readonly finished: boolean;
+  }[] = [
+    ...finishedTrips.map((t) => ({ route: t.route, state: t.vehicleState, finished: true })),
+    ...routes.map((route) => ({ route, state: states.get(route.vehicleId), finished: false })),
+  ];
+  for (const { route, state, finished } of trips) {
     const vehicleId = route.vehicleId;
     const fail = (invariant: FleetInvariant, detail: string): void => {
       violations.push({ invariant, vehicleId, detail });
     };
 
     // COMMITMENT
-    const state = states.get(vehicleId);
+    if (finished && state?.phase !== "completed") {
+      fail("COMMITMENT", `Earlier trip ${route.routeId} is ${String(state?.phase)}, not completed`);
+    }
     let modifiableFrom: RouteEdgePosition | null = null;
     if (state === undefined) {
       fail("COMMITMENT", `No vehicle state for route ${route.routeId}`);
@@ -244,12 +271,12 @@ export function checkFleetInvariants(
       }
     }
     for (const [orderId, holder] of held) {
-      if (holder === vehicleId && !cancelled.has(orderId)) {
+      if (!finished && holder === vehicleId && !cancelled.has(orderId)) {
         demand += demandOf(input.orders, orderId, fail);
       }
     }
 
-    if (input.assignments !== undefined) {
+    if (!finished && input.assignments !== undefined) {
       demand = assignedDemand.get(vehicleId) ?? 0;
     }
     const vehicle = input.vehicles.find((v) => v.id === vehicleId);
@@ -289,7 +316,7 @@ export function checkFleetInvariants(
   violations.push(...vehicleStatusViolations(routes, states, held, input.brokenDownVehicleIds));
   if (input.deliveries !== undefined) {
     violations.push(
-      ...orderStatusViolations(routes, states, input.deliveries, cancelled, held),
+      ...orderStatusViolations(routes, states, finishedTrips, input.deliveries, cancelled, held),
     );
   }
   if (input.assignments !== undefined) {
@@ -297,6 +324,7 @@ export function checkFleetInvariants(
       ...assignmentViolations(
         routes,
         states,
+        finishedTrips,
         held,
         input.unassignedOrders,
         input.assignments,
@@ -451,6 +479,7 @@ function structureProblem(route: ExpandedRoute, graph: RoadGraph): string | null
 function orderStatusViolations(
   routes: readonly ExpandedRoute[],
   states: ReadonlyMap<string, VehicleSimulationState>,
+  finishedTrips: readonly FinishedTrip[],
   deliveries: readonly OrderDeliveryRecord[],
   cancelled: ReadonlySet<string>,
   held: ReadonlyMap<string, string>,
@@ -488,13 +517,19 @@ function orderStatusViolations(
     const recorded = deliveries
       .filter((record) => record.vehicleId === vehicleId)
       .map((record) => record.orderId);
+    const served = [
+      ...finishedTrips
+        .filter((trip) => trip.route.vehicleId === vehicleId)
+        .flatMap((trip) => trip.vehicleState.servedOrderIds),
+      ...state.servedOrderIds,
+    ];
     if (
-      recorded.length !== state.servedOrderIds.length ||
-      recorded.some((orderId, index) => orderId !== state.servedOrderIds[index])
+      recorded.length !== served.length ||
+      recorded.some((orderId, index) => orderId !== served[index])
     ) {
       fail(
         vehicleId,
-        `Vehicle ${vehicleId} servedOrderIds [${state.servedOrderIds.join(", ")}] differ from its delivery records [${recorded.join(", ")}]`,
+        `Vehicle ${vehicleId} servedOrderIds [${served.join(", ")}] differ from its delivery records [${recorded.join(", ")}]`,
       );
     }
 
@@ -539,6 +574,7 @@ function orderStatusViolations(
 function assignmentViolations(
   routes: readonly ExpandedRoute[],
   states: ReadonlyMap<string, VehicleSimulationState>,
+  finishedTrips: readonly FinishedTrip[],
   held: ReadonlyMap<string, string>,
   pool: ReadonlySet<string> | undefined,
   assignments: readonly OrderAssignment[],
@@ -573,6 +609,10 @@ function assignmentViolations(
     }
     for (const orderId of state.servedOrderIds) at(orderId, `served:${route.vehicleId}`);
     for (const orderId of state.skippedOrderIds) at(orderId, `skipped:${route.vehicleId}`);
+  }
+  for (const { route, vehicleState } of finishedTrips) {
+    for (const orderId of vehicleState.servedOrderIds) at(orderId, `served:${route.vehicleId}`);
+    for (const orderId of vehicleState.skippedOrderIds) at(orderId, `skipped:${route.vehicleId}`);
   }
   for (const [orderId, vehicleId] of held) at(orderId, `held:${vehicleId}`);
   for (const orderId of pool ?? []) at(orderId, "pool");

@@ -2,6 +2,7 @@ import type { RoadGraph } from "./RoadGraph.js";
 import type { Depot, Order, Route, Vehicle } from "./types.js";
 import {
   resolveRouteCommitment,
+  standingPosition,
   type RouteEdgePosition,
 } from "./affectedEntities.js";
 import { checkPlanFeasibility } from "./planFeasibility.js";
@@ -48,9 +49,10 @@ export type VehiclePhase =
   | "blocked"
   | "completed"
   /**
-   * Broken down (M9): terminal. The vehicle stays where it stopped, on an
-   * edge (`currentEdgeId`, with the elapsed time and locked duration it had)
-   * or at a node, and never moves, serves or takes an order again.
+   * Broken down (M9): the vehicle stays where it stopped, on an edge
+   * (`currentEdgeId`, with the elapsed time and locked duration it had) or at
+   * a node. It does not move, serve or take an order until `returnToService`
+   * (M11).
    */
   | "broken_down";
 
@@ -134,6 +136,19 @@ export interface RouteProgressSnapshot {
   readonly simTime: number;
   readonly routes: readonly ExpandedRoute[];
   readonly vehicleStates: readonly VehicleSimulationState[];
+  /**
+   * Earlier trips of vehicles that have left the depot again (M11), in the
+   * order they were archived. `routes` and `vehicleStates` always describe a
+   * vehicle's latest trip; its earlier ones are history and never change.
+   */
+  readonly finishedTrips: readonly FinishedTrip[];
+}
+
+/** One completed depot-to-depot trip (M11). */
+export interface FinishedTrip {
+  readonly route: ExpandedRoute;
+  /** The vehicle's state when it was back at the depot (phase `completed`). */
+  readonly vehicleState: VehicleSimulationState;
 }
 
 export interface SimulationEngineOptions {
@@ -323,11 +338,11 @@ export type VehicleBreakdownResult =
       readonly detail: string;
     };
 
-/** A request to send a parked vehicle out of the depot (M10). */
+/** A request to send a vehicle out of the depot (M10; next trips M11). */
 export interface VehicleDispatchRequest {
   readonly expectedSimTime: number;
   /**
-   * The vehicle's first route: version 1, from the depot to at least one stop
+   * The route of the new trip: version 1, from the depot to at least one stop
    * and back, over open edges. Every stop's order must be unassigned.
    */
   readonly route: ExpandedRoute;
@@ -362,6 +377,59 @@ export type VehicleDispatchResult =
       readonly reason: VehicleDispatchFailureReason;
       readonly detail: string;
     };
+
+/** A request to put a broken-down vehicle back into service (M11). */
+export interface VehicleReturnRequest {
+  readonly vehicleId: string;
+  readonly expectedSimTime: number;
+  /** The engine's own route object from the snapshot (compared by identity). */
+  readonly expectedRoute: ExpandedRoute;
+  readonly expectedVehicleState: VehicleSimulationState;
+  /**
+   * How the vehicle continues, from where it stands to the depot: the next
+   * version of its route. Every edge it has driven, and the edge it stopped
+   * on, stay; everything after them is new. It may equal the old plan.
+   */
+  readonly newRoute: ExpandedRoute;
+}
+
+export type VehicleReturnFailureReason =
+  | "NOT_RUNNING"
+  | "UNKNOWN_VEHICLE"
+  | "STALE_SIM_TIME"
+  | "STALE_ROUTE"
+  | "PROGRESS_MISMATCH"
+  | "VEHICLE_NOT_BROKEN_DOWN"
+  | "INVALID_ROUTE"
+  | "UNKNOWN_ORDER"
+  | "ORDER_CANCELLED"
+  | "ORDER_ASSIGNED_ELSEWHERE";
+
+export type VehicleReturnResult =
+  | {
+      readonly ok: true;
+      /** The engine's own frozen copy, now committed. */
+      readonly route: ExpandedRoute;
+      /** Orders the vehicle was given with the new route, in visiting order. */
+      readonly orderIds: readonly string[];
+      /** `vehicle.available`, then what happens at once. */
+      readonly events: readonly SimulationEvent[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: VehicleReturnFailureReason;
+      readonly detail: string;
+    };
+
+export interface AdvanceOptions {
+  /**
+   * Stop at the first instant at which a vehicle gets back to the depot, even
+   * before the target, so that it can be sent out again (M11). The simulation
+   * is not completed there: the caller must then call `completeIfIdle`.
+   * Default false.
+   */
+  readonly stopWhenVehicleReturns?: boolean;
+}
 
 interface AssignmentEntry {
   state: OrderAssignmentState;
@@ -413,11 +481,17 @@ export class SimulationEngine {
   #runtimes: readonly VehicleRuntime[];
   /** Every vehicle the engine was given, routed or parked at the depot (M10). */
   readonly #knownVehicleIds: ReadonlySet<string>;
+  /** Earlier trips of vehicles that left again (M11). Append-only. */
+  readonly #finishedTrips: FinishedTrip[] = [];
   #maxSteps: number;
   readonly #deliveries: OrderDeliveryRecord[] = [];
+  /** Every delivered order and its vehicle, over all trips (M11). */
+  readonly #deliveredBy = new Map<string, string>();
   /** M8.0: every registered order's current assignment. */
   readonly #assignments = new Map<string, AssignmentEntry>();
   #status: SimulationStatus = "not_started";
+  /** See keepOpen (M11). */
+  #open = false;
   #completedAtSimTime: number | null = null;
 
   constructor(options: SimulationEngineOptions) {
@@ -662,7 +736,7 @@ export class SimulationEngine {
       );
     }
 
-    const guarded = this.#guard(request, true);
+    const guarded = this.#guard(request, "completed");
     if (!guarded.ok) {
       return assignmentFailure(
         guarded.reason === "VEHICLE_COMPLETED" ? "UNKNOWN_VEHICLE" : guarded.reason,
@@ -684,7 +758,7 @@ export class SimulationEngine {
         `Order ${request.orderId} is not assigned to vehicle ${runtime.vehicleId}`,
       );
     }
-    if (runtime.servedOrderIds.includes(request.orderId)) {
+    if (this.#deliveredBy.has(request.orderId)) {
       return assignmentFailure(
         "ORDER_ALREADY_SERVED",
         `Order ${request.orderId} was served by vehicle ${runtime.vehicleId}`,
@@ -717,13 +791,14 @@ export class SimulationEngine {
     if (entry.state === "cancelled") {
       return Object.freeze({ ok: true });
     }
+    const servedBy = this.#deliveredBy.get(orderId);
+    if (servedBy !== undefined) {
+      return assignmentFailure(
+        "ORDER_ALREADY_SERVED",
+        `Order ${orderId} was served by vehicle ${servedBy}`,
+      );
+    }
     for (const runtime of this.#runtimes) {
-      if (runtime.servedOrderIds.includes(orderId)) {
-        return assignmentFailure(
-          "ORDER_ALREADY_SERVED",
-          `Order ${orderId} was served by vehicle ${runtime.vehicleId}`,
-        );
-      }
       if (aheadOrderIds(runtime).has(orderId)) {
         return assignmentFailure(
           "ORDER_STILL_ON_ROUTE",
@@ -751,7 +826,7 @@ export class SimulationEngine {
     | { readonly ok: true; readonly claimed: readonly string[] }
     | {
         readonly ok: false;
-        readonly reason: RouteReplacementFailureReason;
+        readonly reason: RouteReplacementFailureReason & VehicleReturnFailureReason;
         readonly detail: string;
       } {
     const claimed: string[] = [];
@@ -813,11 +888,12 @@ export class SimulationEngine {
   }
 
   /**
-   * Takes one vehicle out of service where it is, permanently (Phase 3, M9).
+   * Takes one vehicle out of service where it is (Phase 3, M9), until
+   * `returnToService` puts it back (M11).
    *
    * The vehicle stops at this instant: on the edge it is traversing (elapsed
    * time and locked duration stay as they are, the rest is never driven) or
-   * at the node it is servicing or waiting at. Its phase becomes the terminal
+   * at the node it is servicing or waiting at. Its phase becomes
    * `broken_down`. Completed edges, legs, served and skipped orders are
    * untouched, and so is its route object, which stays as the record of what
    * was planned; its legs ahead no longer count as anybody's plan.
@@ -850,13 +926,12 @@ export class SimulationEngine {
     }
     const { runtime } = guarded;
 
-    const served = new Set(runtime.servedOrderIds);
     const released = [...this.#assignments.entries()]
       .filter(
         ([orderId, entry]) =>
           entry.state === "assigned" &&
           entry.vehicleId === runtime.vehicleId &&
-          !served.has(orderId),
+          !this.#deliveredBy.has(orderId),
       )
       .map(([orderId]) => orderId)
       .sort(compareIds);
@@ -889,10 +964,12 @@ export class SimulationEngine {
   }
 
   /**
-   * Sends a parked vehicle out of the depot with its first route (Phase 3,
-   * M10). The vehicle must be one the engine was given at construction and
-   * must not have had a route yet: a vehicle that completed its route or broke
-   * down is never sent out again.
+   * Sends a vehicle out of the depot with a new route (Phase 3, M10). The
+   * vehicle must be one the engine was given at construction and must be at
+   * the depot: it never had a route, or it completed its last one (M11). In
+   * the second case the finished trip is archived unchanged and the new route
+   * is a trip of its own, with its own history. Whether a vehicle SHOULD go
+   * again is the caller's policy.
    *
    * The route is checked with the same structural rules as a plan replacement
    * (numbered and chained legs from the depot and back, kinds, sequence
@@ -918,13 +995,18 @@ export class SimulationEngine {
     if (!this.#knownVehicleIds.has(route.vehicleId)) {
       return dispatchFailure("UNKNOWN_VEHICLE", `No vehicle ${route.vehicleId} in this simulation`);
     }
-    if (this.#runtimes.some((runtime) => runtime.vehicleId === route.vehicleId)) {
+    const last = this.#runtimes.find((runtime) => runtime.vehicleId === route.vehicleId);
+    if (last !== undefined && last.phase !== "completed") {
       return dispatchFailure(
         "VEHICLE_ALREADY_ROUTED",
-        `Vehicle ${route.vehicleId} already has or had a route`,
+        `Vehicle ${route.vehicleId} is not at the depot (${last.phase})`,
       );
     }
-    if (route.routeId.length === 0 || this.#runtimes.some((r) => r.expanded.routeId === route.routeId)) {
+    if (
+      route.routeId.length === 0 ||
+      this.#runtimes.some((r) => r.expanded.routeId === route.routeId) ||
+      this.#finishedTrips.some((trip) => trip.route.routeId === route.routeId)
+    ) {
       return dispatchFailure("INVALID_ROUTE", `Route ID ${route.routeId} is empty or already in use`);
     }
     if (route.legs.length < 2) {
@@ -965,8 +1047,13 @@ export class SimulationEngine {
       this.#assignments.set(orderId, { state: "assigned", vehicleId: route.vehicleId });
     }
     const runtime = newRuntime(freezeExpandedRoute(route));
+    if (last !== undefined) {
+      this.#finishedTrips.push(
+        Object.freeze({ route: last.expanded, vehicleState: this.#snapshotVehicle(last) }),
+      );
+    }
     this.#runtimes = Object.freeze(
-      [...this.#runtimes, runtime].sort((a, b) => compareIds(a.vehicleId, b.vehicleId)),
+      [...this.#runtimes.filter((r) => r !== last), runtime].sort((a, b) => compareIds(a.vehicleId, b.vehicleId)),
     );
     this.#maxSteps = this.#transitionBudget();
 
@@ -977,12 +1064,134 @@ export class SimulationEngine {
       vehicleId: runtime.vehicleId,
       routeId: runtime.expanded.routeId,
       depotNodeId: this.#depotNodeId,
+      tripNumber:
+        this.#finishedTrips.filter((trip) => trip.route.vehicleId === runtime.vehicleId).length + 1,
       orderIds: Object.freeze(orderIds),
     });
     this.#beginLeg(runtime);
     this.#settle(request.deferCompletion !== true);
 
     return Object.freeze({ ok: true, route: runtime.expanded, events: this.#log.since(from) });
+  }
+
+  /**
+   * Puts a broken-down vehicle back into service where it stands (M11).
+   *
+   * `newRoute` is the next version of its route. What the vehicle has driven
+   * cannot change: every leg before its current one, and on the current leg
+   * the edges it completed and the edge it stopped on. Everything after that
+   * is new, the end of the current leg included, because its order was
+   * released by the breakdown. The rest follows the rules of a plan
+   * replacement: the route is checked in the same way, must end at the depot
+   * over open edges, and every order on it must be unassigned (claimed here).
+   *
+   * The vehicle then continues at this instant: it finishes the edge it was
+   * on, with the duration locked when it entered it, or leaves the node. If
+   * it broke down during a service, that visit no longer counts as a completed
+   * leg; if the new route serves the same order first, the service starts
+   * again from the beginning. Nothing changes on failure.
+   */
+  returnToService(request: VehicleReturnRequest): VehicleReturnResult {
+    if (this.#status !== "running") {
+      return returnFailure(
+        "NOT_RUNNING",
+        `Vehicles can only return to service while the simulation is running (status: ${this.#status})`,
+      );
+    }
+
+    const guarded = this.#guard(request, "broken_down");
+    if (!guarded.ok) {
+      return returnFailure(
+        guarded.reason === "VEHICLE_COMPLETED" || guarded.reason === "VEHICLE_BROKEN_DOWN"
+          ? "VEHICLE_NOT_BROKEN_DOWN"
+          : guarded.reason,
+        guarded.detail,
+      );
+    }
+    const { runtime, current } = guarded;
+    if (runtime.phase !== "broken_down") {
+      return returnFailure(
+        "VEHICLE_NOT_BROKEN_DOWN",
+        `Vehicle ${runtime.vehicleId} is ${runtime.phase}`,
+      );
+    }
+
+    const position = standingPosition(runtime.expanded, current);
+    const problem = checkPlanReplacement(
+      runtime.expanded,
+      request.newRoute,
+      position,
+      this.#graph,
+      true,
+    );
+    if (problem !== null) {
+      return returnFailure("INVALID_ROUTE", problem);
+    }
+    const assignment = this.#checkPlanAssignments(runtime, request.newRoute, position.legIndex, []);
+    if (!assignment.ok) {
+      return returnFailure(assignment.reason, assignment.detail);
+    }
+
+    // Everything is validated: commit the orders, the route and the vehicle.
+    for (const orderId of assignment.claimed) {
+      this.#assignments.set(orderId, { state: "assigned", vehicleId: runtime.vehicleId });
+    }
+    const committed = freezeExpandedRoute(request.newRoute);
+    runtime.expanded = committed;
+    this.#maxSteps = this.#transitionBudget();
+    if (runtime.completedLegIndexes.at(-1) === runtime.legIndex) {
+      runtime.completedLegIndexes.pop(); // the interrupted service
+    }
+    runtime.serviceElapsed = 0;
+    runtime.phase = "traveling";
+
+    const from = this.#log.size;
+    this.#emit({
+      simTime: this.#clock.simTime,
+      type: "vehicle.available",
+      vehicleId: runtime.vehicleId,
+      routeId: committed.routeId,
+      legIndex: runtime.legIndex,
+      edgeId: runtime.currentEdgeId,
+      nodeId: runtime.currentNodeId,
+      orderIds: Object.freeze([...assignment.claimed]),
+    });
+    if (runtime.currentEdgeId === null) {
+      runtime.edgeIndexInLeg = position.edgeIndexInLeg;
+      const leg = this.#requireLeg(runtime);
+      if (runtime.edgeIndexInLeg < leg.edgeIds.length) {
+        this.#enterEdge(runtime, leg);
+      } else {
+        this.#arriveAtLegEnd(runtime, leg);
+      }
+    }
+    this.#settle();
+
+    return Object.freeze({
+      ok: true,
+      route: committed,
+      orderIds: Object.freeze([...assignment.claimed]),
+      events: this.#log.since(from),
+    });
+  }
+
+  /**
+   * Keeps the simulation running while no vehicle is on the road (M11), so
+   * that later events (a new order, a repaired vehicle) still find it open.
+   * Time then passes without anything happening. Without this the simulation
+   * completes as soon as every vehicle is home or broken down.
+   */
+  keepOpen(): void {
+    this.#open = true;
+  }
+
+  /**
+   * Ends `keepOpen`: no further work is coming. The simulation completes now
+   * if no vehicle is on the road, otherwise as soon as the last one is home.
+   */
+  close(): readonly SimulationEvent[] {
+    this.#open = false;
+    return this.completeIfIdle();
   }
 
   /**
@@ -1091,7 +1300,8 @@ export class SimulationEngine {
       readonly expectedRoute: ExpandedRoute;
       readonly expectedVehicleState: VehicleSimulationState;
     },
-    allowCompleted = false,
+    /** A phase that is normally refused but fine for this request. */
+    allowed: "completed" | "broken_down" | null = null,
   ):
     | {
         readonly ok: true;
@@ -1141,7 +1351,7 @@ export class SimulationEngine {
       };
     }
 
-    if (runtime.phase === "completed" && !allowCompleted) {
+    if (runtime.phase === "completed" && allowed !== "completed") {
       return {
         ok: false,
         reason: "VEHICLE_COMPLETED",
@@ -1149,7 +1359,7 @@ export class SimulationEngine {
       };
     }
 
-    if (runtime.phase === "broken_down") {
+    if (runtime.phase === "broken_down" && allowed !== "broken_down") {
       return {
         ok: false,
         reason: "VEHICLE_BROKEN_DOWN",
@@ -1340,9 +1550,10 @@ export class SimulationEngine {
       const nextTransition = this.#timeToNextTransition();
       if (!Number.isFinite(nextTransition)) {
         // Nothing will ever happen on its own. A blocked vehicle waits for an
-        // outside change (a reopening), so time must still reach the caller's
-        // target. Otherwise the engine has stalled and the clock stops.
-        if (this.#hasBlockedVehicle()) {
+        // outside change (a reopening), and an open simulation for new work
+        // (M11), so time must still reach the caller's target. Otherwise the
+        // engine has stalled and the clock stops.
+        if (this.#isWaiting()) {
           this.#clock.advance(remaining);
         }
         break;
@@ -1381,9 +1592,10 @@ export class SimulationEngine {
    * "block" a blocked vehicle is not a stall: the clock still reaches the
    * target. A target equal to the current time emits nothing. A target
    * before the current time is invalid, even after completion, because the
-   * request is absolute.
+   * request is absolute. With `stopWhenVehicleReturns` (M11) the clock also
+   * stops short when a vehicle gets back to the depot.
    */
-  advanceTo(targetTime: number): readonly SimulationEvent[] {
+  advanceTo(targetTime: number, options: AdvanceOptions = {}): readonly SimulationEvent[] {
     if (this.#status === "not_started") {
       throw new Error("Cannot advance a simulation that has not been started");
     }
@@ -1411,8 +1623,8 @@ export class SimulationEngine {
 
       const nextTransition = this.#timeToNextTransition();
       if (!Number.isFinite(nextTransition)) {
-        // See advanceBy: waiting blocked vehicles let time reach the target.
-        if (this.#hasBlockedVehicle()) {
+        // See advanceBy: while something is awaited, time reaches the target.
+        if (this.#isWaiting()) {
           this.#clock.advanceTo(targetTime);
         }
         break;
@@ -1431,6 +1643,15 @@ export class SimulationEngine {
         this.#clock.advanceTo(targetTime);
       } else {
         this.#clock.advance(step);
+      }
+
+      if (options.stopWhenVehicleReturns === true) {
+        const settledFrom = this.#log.size;
+        this.#settle(false);
+        if (this.#log.since(settledFrom).some((e) => e.type === "vehicle.route_completed")) {
+          break;
+        }
+        continue;
       }
 
       this.#settle();
@@ -1525,6 +1746,7 @@ export class SimulationEngine {
       vehicleStates: Object.freeze(
         this.#runtimes.map((runtime) => this.#snapshotVehicle(runtime)),
       ),
+      finishedTrips: Object.freeze([...this.#finishedTrips]),
     });
   }
 
@@ -1603,8 +1825,9 @@ export class SimulationEngine {
    * legs and zero service time completely before the next vehicle is touched,
    * without ever needing another advanceBy call.
    *
-   * With `complete` false the simulation stays running even if no vehicle is
-   * active any more (M10, `deferCompletion`).
+   * With `complete` false, or while the simulation is kept open (M11), it
+   * stays running even if no vehicle is active any more (M10,
+   * `deferCompletion`).
    */
   #settle(complete = true): void {
     let steps = 0;
@@ -1629,6 +1852,7 @@ export class SimulationEngine {
 
     if (
       complete &&
+      !this.#open &&
       this.#status === "running" &&
       this.#runtimes.every(
         (runtime) => runtime.phase === "completed" || runtime.phase === "broken_down",
@@ -1722,6 +1946,7 @@ export class SimulationEngine {
     });
 
     runtime.servedOrderIds.push(orderId);
+    this.#deliveredBy.set(orderId, runtime.vehicleId);
     this.#deliveries.push({
       orderId,
       nodeId: leg.toNodeId,
@@ -1977,8 +2202,16 @@ export class SimulationEngine {
     return budget * 4 + 64;
   }
 
-  #hasBlockedVehicle(): boolean {
-    return this.#runtimes.some((runtime) => runtime.phase === "blocked");
+  /**
+   * True when time may pass although no transition is due: a blocked vehicle
+   * waits for a reopening, or the simulation is kept open and nobody is on an
+   * edge (M11).
+   */
+  #isWaiting(): boolean {
+    return (
+      this.#runtimes.some((runtime) => runtime.phase === "blocked") ||
+      (this.#open && !this.#runtimes.some((runtime) => runtime.phase === "traveling"))
+    );
   }
 
   #emit(event: SimulationEventInput): void {
@@ -2075,6 +2308,10 @@ function breakdownFailure(
   reason: VehicleBreakdownFailureReason,
   detail: string,
 ): VehicleBreakdownResult {
+  return Object.freeze({ ok: false, reason, detail });
+}
+
+function returnFailure(reason: VehicleReturnFailureReason, detail: string): VehicleReturnResult {
   return Object.freeze({ ok: false, reason, detail });
 }
 
@@ -2276,6 +2513,8 @@ function checkPlanReplacement(
   next: ExpandedRoute,
   boundary: RouteEdgePosition,
   graph: RoadGraph,
+  /** True for a vehicle returning to service: it may resume its old plan (M11). */
+  allowUnchanged = false,
 ): string | null {
   if (
     next.routeId !== current.routeId ||
@@ -2414,7 +2653,7 @@ function checkPlanReplacement(
         sameEdgeIds(leg.edgeIds, old.edgeIds)
       );
     });
-  if (unchanged) {
+  if (unchanged && !allowUnchanged) {
     return "Replacement does not change the committed plan";
   }
 

@@ -311,6 +311,7 @@ export function toEventDto(
     case "vehicle.blocked":
     case "vehicle.unblocked":
     case "vehicle.broken_down":
+    case "vehicle.available":
       return {
         ...base,
         vehicleId: event.vehicleId,

@@ -32,6 +32,9 @@ import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
  *   new orders (M10, S4) how many new orders were delivered, how many stayed
  *                        unassigned, vehicles sent out, and the mean time from
  *                        arrival to delivery (delivered ones only)
+ *   mean delivery time   (M11, breakdown scenarios) over delivered orders only, so
+ *                        compare it only where the same orders were delivered
+ *   next trips (M11)     fleetsync vs fleetsync_multitrip, in the same form
  *   product policies (M10) fleetsync vs fleetsync_full, paired by seed, in the
  *                        same form as the M8.5 comparison
  * BenchmarkCost (secondary, Notion policy weights; lateness is N/A because
@@ -102,6 +105,8 @@ export const CSV_COLUMNS = [
   "brokenVehicles",
   // M10 (appended; 0 without a new order or a vehicle sent out)
   "createdOrders", "createdDelivered", "createdWaitTotal", "dispatchedVehicles", "dispatchedOrders",
+  // M11 (appended; the first four are 0 without a repaired vehicle or a second trip)
+  "returnedVehicles", "returnedOrders", "nextTrips", "nextTripOrders", "deliveryTimeTotal",
 ] as const;
 
 export function toCsv(rows: readonly BenchmarkRow[]): string {
@@ -118,6 +123,9 @@ export function toCsv(rows: readonly BenchmarkRow[]): string {
   }
   return `${lines.join("\n")}\n`;
 }
+
+/** Arms compared in the one-line breakdown and new-order summaries. */
+const DERIVED_ARMS = ["static_only", "cold", "fleetsync", "fleetsync_full", "fleetsync_multitrip"] as const;
 
 interface Stat {
   readonly mean: number;
@@ -233,15 +241,22 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
           `cancelled orders (all strategies) = ${String(cancelled)}; travel saved vs static-only: cold ${saved("cold")}, fleetsync ${saved("fleetsync")}; stops driven to but skipped: static-only ${skipped("static_only")}, cold ${skipped("cold")}, fleetsync ${skipped("fleetsync")}`,
         );
       }
-      const broken = so.reduce((a, r) => a + r.brokenVehicles, 0);
+      const broken = so.reduce((a, r) => a + r.brokenVehicles + r.returnedVehicles, 0);
+      const repaired = so.reduce((a, r) => a + r.returnedVehicles, 0);
       if (broken > 0) {
         const total = (strategy: StrategyId, f: (r: BenchmarkRow) => number): string =>
           String(cell.filter((r) => r.strategy === strategy).reduce((a, r) => a + f(r), 0));
         const line = (strategy: StrategyId): string =>
-          `${strategy} ${total(strategy, (r) => r.releasedOrders)}/${total(strategy, (r) => r.poolInsertions + r.dispatchedOrders)}/${total(strategy, (r) => r.unassignedOrders)}`;
+          `${strategy} ${total(strategy, (r) => r.releasedOrders)}/${total(strategy, (r) => r.poolInsertions + r.dispatchedOrders + r.returnedOrders + r.nextTripOrders)}/${total(strategy, (r) => r.unassignedOrders)}`;
         derived.push(
-          `broken-down vehicles = ${String(broken)}; orders released/reassigned/left unassigned: ${(["static_only", "cold", "fleetsync", "fleetsync_full"] as const).map(line).join(", ")}`,
+          `broken-down vehicles = ${String(broken)}${repaired === 0 ? "" : ` (repaired later: ${String(repaired)})`}; orders released/reassigned/left unassigned: ${DERIVED_ARMS.map(line).join(", ")}`,
         );
+        const mean = (strategy: StrategyId): string => {
+          const runs = cell.filter((r) => r.strategy === strategy);
+          const delivered = runs.reduce((a, r) => a + r.delivered, 0);
+          return `${strategy} ${delivered === 0 ? "N/A" : (runs.reduce((a, r) => a + r.deliveryTimeTotal, 0) / delivered).toFixed(1)}`;
+        };
+        derived.push(`mean delivery time (delivered orders): ${DERIVED_ARMS.map(mean).join(", ")}`);
       }
       if (so.some((r) => r.createdOrders > 0)) {
         const line = (strategy: StrategyId): string => {
@@ -249,15 +264,16 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
           const sum = (f: (r: BenchmarkRow) => number): number => runs.reduce((a, r) => a + f(r), 0);
           const delivered = sum((r) => r.createdDelivered);
           const wait = delivered === 0 ? "N/A" : (sum((r) => r.createdWaitTotal) / delivered).toFixed(1);
-          return `${strategy} ${String(delivered)}/${String(sum((r) => r.unassignedOrders))}/${String(sum((r) => r.dispatchedVehicles))}/${wait}`;
+          return `${strategy} ${String(delivered)}/${String(sum((r) => r.unassignedOrders))}/${String(sum((r) => r.dispatchedVehicles + r.nextTrips))}/${wait}`;
         };
         derived.push(
-          `new orders = ${String(so.reduce((a, r) => a + r.createdOrders, 0))}; delivered/left unassigned/vehicles sent out/mean time to delivery: ${(["static_only", "cold", "fleetsync", "fleetsync_full"] as const).map(line).join(", ")}`,
+          `new orders = ${String(so.reduce((a, r) => a + r.createdOrders, 0))}; delivered/left unassigned/vehicles sent out/mean time to delivery: ${DERIVED_ARMS.map(line).join(", ")}`,
         );
       }
       out.push("", `Derived: ${derived.join("; ")}.`, "");
       out.push(...pairedSection(cell, "fleetsync_reassign", "Reassignment (M8.5)", "reassign"));
       out.push(...pairedSection(cell, "fleetsync_full", "Product policies (M10)", "full"));
+      out.push(...pairedSection(cell, "fleetsync_multitrip", "Next trips (M11)", "multitrip"));
     }
   }
   return `${out.join("\n")}\n`;
@@ -304,11 +320,12 @@ function pairedSection(
     else same += 1;
     if (k.totalTravelTime > 0) travelDiff.push((100 * (r.totalTravelTime - k.totalTravelTime)) / k.totalTravelTime);
   }
+  const again = other.reduce((a, r) => a + r.nextTrips, 0);
   const sentOut = other.reduce((a, r) => a + r.dispatchedVehicles, 0);
   const median = (v: readonly number[]): string => (v.length === 0 ? "N/A" : percentile(v, 50).toFixed(2));
   out.push(
     "",
-    `Paired by seed (${label} - keep): delivered more in ${String(more)}, fewer in ${String(fewer)}, same in ${String(same)} seeds; median delivered difference ${median(deliveredDiff)}; median travel difference ${median(travelDiff)}%.${sentOut === 0 ? "" : ` Vehicles sent out: ${String(sentOut)}.`}`,
+    `Paired by seed (${label} - keep): delivered more in ${String(more)}, fewer in ${String(fewer)}, same in ${String(same)} seeds; median delivered difference ${median(deliveredDiff)}; median travel difference ${median(travelDiff)}%.${sentOut === 0 ? "" : ` Vehicles sent out: ${String(sentOut)}.`}${again === 0 ? "" : ` Next trips: ${String(again)}.`}`,
     "",
   );
   return out;

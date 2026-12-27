@@ -20,6 +20,7 @@ import type { Order, OrderStatus } from "./types.js";
  *              is the arrival order of a leg of a committed route and has not
  *              been served is `assigned`. The route of a broken-down vehicle
  *              (M9) assigns nothing: whatever it had not served was released.
+ *              Earlier trips (`finishedTrips`, M11) count for `delivered`.
  *   held       the UNREACHABLE pool (orderId -> vehicleId): `unreachable`.
  *
  * Anything else is `pending`.
@@ -36,7 +37,8 @@ import type { Order, OrderStatus } from "./types.js";
 export interface OrderStatusInput {
   /** The order registry, in registration order. */
   readonly orders: readonly Order[];
-  readonly snapshot: Pick<RouteProgressSnapshot, "routes" | "vehicleStates">;
+  readonly snapshot: Pick<RouteProgressSnapshot, "routes" | "vehicleStates"> &
+    Partial<Pick<RouteProgressSnapshot, "finishedTrips">>;
   /** UNREACHABLE pool: orderId -> vehicleId still carrying it. */
   readonly heldOrders?: ReadonlyMap<string, string>;
 }
@@ -45,7 +47,8 @@ export function deriveOrderStatuses(
   input: OrderStatusInput,
 ): ReadonlyMap<string, OrderStatus> {
   const served = new Set<string>();
-  for (const state of input.snapshot.vehicleStates) {
+  const finished = (input.snapshot.finishedTrips ?? []).map((trip) => trip.vehicleState);
+  for (const state of [...finished, ...input.snapshot.vehicleStates]) {
     for (const orderId of state.servedOrderIds) {
       served.add(orderId);
     }

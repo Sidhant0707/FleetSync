@@ -4,8 +4,8 @@
  * The seven Phase 2 events, plus `vehicle.blocked` / `vehicle.unblocked`
  * (Phase 3, M4), emitted only with closedEdgePolicy "block",
  * `order.skipped` (Phase 3, M7.1), emitted when a vehicle reaches a stop whose
- * service was cancelled, `vehicle.broken_down` (Phase 3, M9), and
- * `vehicle.dispatched` (Phase 3, M10).
+ * service was cancelled, `vehicle.broken_down` (Phase 3, M9),
+ * `vehicle.dispatched` (Phase 3, M10), and `vehicle.available` (Phase 3, M11).
  *
  * Every event carries a monotonic `seq` assigned by the log, so the log is a
  * total order and never needs re-sorting.
@@ -22,6 +22,7 @@ export type SimulationEventType =
   | "vehicle.unblocked"
   | "vehicle.broken_down"
   | "vehicle.dispatched"
+  | "vehicle.available"
   | "simulation.completed";
 
 interface SimulationEventBase<TType extends SimulationEventType> {
@@ -131,7 +132,23 @@ export interface VehicleStoppedEvent
 }
 
 /**
- * A vehicle that was parked at the depot leaves with its first route (M10).
+ * A broken-down vehicle is back in service where it stands (M11): on `edgeId`,
+ * or at `nodeId`; exactly one of the two is set.
+ */
+export interface VehicleAvailableAgainEvent
+  extends SimulationEventBase<"vehicle.available"> {
+  readonly vehicleId: string;
+  readonly routeId: string;
+  readonly legIndex: number;
+  readonly edgeId: string | null;
+  readonly nodeId: string | null;
+  /** Orders it was given in the same operation, in visiting order. */
+  readonly orderIds: readonly string[];
+}
+
+/**
+ * A vehicle at the depot is sent out during the run: one that was parked
+ * (M10), or one that is home and leaves for another trip (M11).
  * `vehicle.departed` follows immediately, as for every other vehicle.
  */
 export interface VehicleDispatchedEvent
@@ -139,6 +156,8 @@ export interface VehicleDispatchedEvent
   readonly vehicleId: string;
   readonly routeId: string;
   readonly depotNodeId: string;
+  /** 1 for the vehicle's first trip of the run, 2 for its second, ... (M11). */
+  readonly tripNumber: number;
   /** Its orders, in visiting order. */
   readonly orderIds: readonly string[];
 }
@@ -161,6 +180,7 @@ export type SimulationEvent =
   | VehicleUnblockedEvent
   | VehicleStoppedEvent
   | VehicleDispatchedEvent
+  | VehicleAvailableAgainEvent
   | SimulationCompletedEvent;
 
 type WithoutSeq<TEvent> = TEvent extends SimulationEvent

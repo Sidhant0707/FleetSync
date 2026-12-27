@@ -139,8 +139,8 @@ describe("planDispatch (M10)", () => {
 
   it("never sends a routed or broken-down vehicle", () => {
     const f = fixture();
-    expect(plan(f, { vehicles: [vehicle("v1")] })).toEqual({ kind: "none", reason: "NO_PARKED_VEHICLE" });
-    expect(plan(f, { vehicles: [vehicle("v1"), vehicle("v2", 10, "broken_down")] })).toEqual({ kind: "none", reason: "NO_PARKED_VEHICLE" });
+    expect(plan(f, { vehicles: [vehicle("v1")] })).toEqual({ kind: "none", reason: "NO_VEHICLE_AT_DEPOT" });
+    expect(plan(f, { vehicles: [vehicle("v1"), vehicle("v2", 10, "broken_down")] })).toEqual({ kind: "none", reason: "NO_VEHICLE_AT_DEPOT" });
     expect(dispatchPlan(f, { vehicles: [vehicle("v1"), vehicle("v2", 10, "broken_down"), vehicle("v3")] }).vehicleId).toBe("v3");
     f.engine.advanceTo(12.5);
     expect(plan(f, { vehicles: [vehicle("v1")] })).toMatchObject({ kind: "none" }); // nearly home, still not parked
