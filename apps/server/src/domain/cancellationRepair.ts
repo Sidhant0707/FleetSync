@@ -4,6 +4,7 @@ import { checkFleetInvariants } from "./fleetInvariants.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute, RouteLeg, RouteLegKind } from "./routeExpansion.js";
 import { resolveRepairBoundary } from "./routeRepair.js";
+import type { TimeRules } from "./schedule.js";
 import type { SequenceLimits } from "./sequenceOptimizer.js";
 import { shortestPath } from "./shortestPath.js";
 import type {
@@ -63,6 +64,8 @@ export interface CancellationRepairInput extends SequenceLimits {
   readonly cancelledOrderIds: readonly string[];
   /** UNREACHABLE pool: orderId -> vehicleId still carrying it. */
   readonly heldOrders?: ReadonlyMap<string, string>;
+  /** For the re-plan of mode B only: a splice never makes a vehicle later (M12). */
+  readonly time?: TimeRules | undefined;
 }
 
 interface PlanBase {
@@ -211,6 +214,7 @@ export function planCancellationRepair(
     vehicleId: assignment.vehicleId,
     heldOrderIds: held,
     excludedOrderIds: input.cancelledOrderIds,
+    time: input.time,
     ...(input.moves === undefined ? {} : { moves: input.moves }),
     ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
     ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),

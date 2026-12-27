@@ -1,5 +1,5 @@
 import { generateInstance, type TierId } from "./instance.js";
-import { buildScenario, runBaseline, type ScenarioId } from "./scenarios.js";
+import { prepareScenario, runBaseline, type ScenarioId } from "./scenarios.js";
 import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
 
 /**
@@ -37,9 +37,11 @@ import { runStrategy, type RunMetrics, type StrategyId } from "./strategies.js";
  *   next trips (M11)     fleetsync vs fleetsync_multitrip, in the same form
  *   product policies (M10) fleetsync vs fleetsync_full, paired by seed, in the
  *                        same form as the M8.5 comparison
- * BenchmarkCost (secondary, Notion policy weights; lateness is N/A because
- * time windows are not implemented): travel + 30 x (vehicles used - 1)
- * + 5 x stop churn.
+ *   time (M12)           fleetsync_multitrip vs fleetsync_timed in the same
+ *                        form; on-time rate = delivered on time / all orders with
+ *                        a window; minutes over the route limit
+ * BenchmarkCost (secondary, Notion policy weights): travel + 30 x (vehicles
+ * used - 1) + 5 x stop churn + 2 x late minutes.
  */
 
 export interface BenchmarkConfig {
@@ -58,7 +60,7 @@ export interface BenchmarkRow extends RunMetrics {
 }
 
 export function benchmarkCost(m: RunMetrics): number {
-  return m.totalTravelTime + 30 * Math.max(0, m.vehiclesUsed - 1) + 5 * m.stopChurn;
+  return m.totalTravelTime + 30 * Math.max(0, m.vehiclesUsed - 1) + 5 * m.stopChurn + 2 * m.latenessTotal;
 }
 
 export function runBenchmark(
@@ -68,12 +70,16 @@ export function runBenchmark(
   const rows: BenchmarkRow[] = [];
   for (const tier of config.tiers) {
     for (const seed of config.seeds) {
-      const instance = generateInstance(tier, seed);
-      const baseline = runBaseline(instance);
+      const plain = generateInstance(tier, seed);
+      const plainBaseline = runBaseline(plain);
       for (const scenario of config.scenarios) {
-        const events = buildScenario(scenario, instance, baseline);
+        const { instance, events, baseline, maxRouteDuration, timed } = prepareScenario(scenario, plain, plainBaseline);
         for (const strategy of config.strategies) {
-          const metrics = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+          const metrics = runStrategy(strategy, instance, events, {
+            horizon: baseline.makespan * 6,
+            maxRouteDuration,
+            timed,
+          });
           const row: BenchmarkRow = {
             tier,
             scenario,
@@ -107,6 +113,9 @@ export const CSV_COLUMNS = [
   "createdOrders", "createdDelivered", "createdWaitTotal", "dispatchedVehicles", "dispatchedOrders",
   // M11 (appended; the first four are 0 without a repaired vehicle or a second trip)
   "returnedVehicles", "returnedOrders", "nextTrips", "nextTripOrders", "deliveryTimeTotal",
+  // M12 (appended; 0 without a window, a route limit or a repair estimate)
+  "windowedOrders", "windowedDelivered", "lateOrders", "latenessTotal", "waitingTotal",
+  "overtimeTrips", "overtimeTotal", "repairWaitOrders",
 ] as const;
 
 export function toCsv(rows: readonly BenchmarkRow[]): string {
@@ -125,7 +134,9 @@ export function toCsv(rows: readonly BenchmarkRow[]): string {
 }
 
 /** Arms compared in the one-line breakdown and new-order summaries. */
-const DERIVED_ARMS = ["static_only", "cold", "fleetsync", "fleetsync_full", "fleetsync_multitrip"] as const;
+const DERIVED_ARMS = [
+  "static_only", "cold", "fleetsync", "fleetsync_full", "fleetsync_multitrip", "fleetsync_timed",
+] as const;
 
 interface Stat {
   readonly mean: number;
@@ -270,10 +281,29 @@ export function toMarkdown(rows: readonly BenchmarkRow[], config: BenchmarkConfi
           `new orders = ${String(so.reduce((a, r) => a + r.createdOrders, 0))}; delivered/left unassigned/vehicles sent out/mean time to delivery: ${DERIVED_ARMS.map(line).join(", ")}`,
         );
       }
+      if (so.some((r) => r.windowedOrders > 0)) {
+        const line = (strategy: StrategyId): string => {
+          const runs = cell.filter((r) => r.strategy === strategy);
+          const sum = (f: (r: BenchmarkRow) => number): number => runs.reduce((a, r) => a + f(r), 0);
+          const onTime = sum((r) => r.windowedDelivered - r.lateOrders);
+          return `${strategy} ${((100 * onTime) / sum((r) => r.windowedOrders)).toFixed(1)}%/${(sum((r) => r.latenessTotal) / runs.length).toFixed(1)}/${(sum((r) => r.waitingTotal) / runs.length).toFixed(1)}`;
+        };
+        derived.push(
+          `orders with a window = ${String(so.reduce((a, r) => a + r.windowedOrders, 0))}; on-time rate/late minutes per run/waiting minutes per run: ${DERIVED_ARMS.map(line).join(", ")}`,
+        );
+      }
+      if (cell.some((r) => r.overtimeTrips > 0)) {
+        const line = (strategy: StrategyId): string => {
+          const runs = cell.filter((r) => r.strategy === strategy);
+          return `${strategy} ${String(runs.reduce((a, r) => a + r.overtimeTrips, 0))}/${runs.reduce((a, r) => a + r.overtimeTotal, 0).toFixed(1)}`;
+        };
+        derived.push(`trips over the route limit/minutes over it: ${DERIVED_ARMS.map(line).join(", ")}`);
+      }
       out.push("", `Derived: ${derived.join("; ")}.`, "");
       out.push(...pairedSection(cell, "fleetsync_reassign", "Reassignment (M8.5)", "reassign"));
       out.push(...pairedSection(cell, "fleetsync_full", "Product policies (M10)", "full"));
       out.push(...pairedSection(cell, "fleetsync_multitrip", "Next trips (M11)", "multitrip"));
+      out.push(...pairedSection(cell, "fleetsync_timed", "Time (M12)", "timed", "fleetsync_multitrip"));
     }
   }
   return `${out.join("\n")}\n`;
@@ -288,8 +318,9 @@ function pairedSection(
   strategy: StrategyId,
   title: string,
   label: string,
+  against: StrategyId = "fleetsync",
 ): string[] {
-  const keep = cell.filter((r) => r.strategy === "fleetsync");
+  const keep = cell.filter((r) => r.strategy === against);
   const other = cell.filter((r) => r.strategy === strategy);
   if (keep.length === 0 || other.length === 0) return [];
   const unserved = (r: BenchmarkRow): number => r.unreachable + r.unassignedOrders;
@@ -325,7 +356,7 @@ function pairedSection(
   const median = (v: readonly number[]): string => (v.length === 0 ? "N/A" : percentile(v, 50).toFixed(2));
   out.push(
     "",
-    `Paired by seed (${label} - keep): delivered more in ${String(more)}, fewer in ${String(fewer)}, same in ${String(same)} seeds; median delivered difference ${median(deliveredDiff)}; median travel difference ${median(travelDiff)}%.${sentOut === 0 ? "" : ` Vehicles sent out: ${String(sentOut)}.`}${again === 0 ? "" : ` Next trips: ${String(again)}.`}`,
+    `Paired by seed (${label} - ${against === "fleetsync" ? "keep" : against}): delivered more in ${String(more)}, fewer in ${String(fewer)}, same in ${String(same)} seeds; median delivered difference ${median(deliveredDiff)}; median travel difference ${median(travelDiff)}%.${sentOut === 0 ? "" : ` Vehicles sent out: ${String(sentOut)}.`}${again === 0 ? "" : ` Next trips: ${String(again)}.`}`,
     "",
   );
   return out;

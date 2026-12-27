@@ -305,6 +305,7 @@ export class OperationalEventProcessor {
             id: event.orderId,
             nodeId: event.nodeId,
             demand: event.demand,
+            ...(event.window === undefined ? {} : { window: Object.freeze({ ...event.window }) }),
             status: "pending",
           }),
         );

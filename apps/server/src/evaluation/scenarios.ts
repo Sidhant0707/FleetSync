@@ -1,5 +1,8 @@
 import type { OperationalEvent } from "../domain/operationalEvents.js";
+import { buildStaticPlan } from "../domain/planBuilder.js";
+import { DEFAULT_LATENESS_WEIGHT, DEFAULT_MAX_ROUTE_DURATION } from "../domain/schedule.js";
 import { SimulationEngine } from "../domain/simulation.js";
+import type { Order } from "../domain/types.js";
 import { createRandom, type BenchmarkInstance } from "./instance.js";
 
 /**
@@ -33,9 +36,25 @@ import { createRandom, type BenchmarkInstance } from "./instance.js";
  *                      spread over 10% to 50% of the makespan (M10), each at a
  *                      random node that has no order and is not the depot,
  *                      with demand 1 to 3 like the original orders.
+ *
+ * M12, all built from the ones above by prepareScenario:
+ *   S3_known_short     the breakdown of S3_breakdown_return, repaired after 10%
+ *                      of the makespan, and the breakdown says so
+ *   S3_known_return    the events of S3_breakdown_return, with that estimate
+ *   S3_known_long      repaired after 60% of the makespan, with that estimate
+ *   S3_known_wrong     the estimate says 25%, but the repair takes 60%
+ *   S7_windows         every second order has a soft time window; no disruption
+ *   S7_windows_*       with windows, and the events of S2_retime, S3_breakdown or
+ *                      S4_new_orders (the new orders have windows too)
+ *   S8_limit_*         a tight maximum route duration (5% above the longest
+ *                      planned route), and the events of S2_retime or
+ *                      S4_new_orders
+ * With windows, every strategy but naive starts from the static plan improved
+ * on travel plus weighted lateness.
  */
 
-export const SCENARIOS = [
+/** The scenarios with events of their own (buildScenario). */
+export const EVENT_SCENARIOS = [
   "S1_none",
   "S2_closure",
   "S2_multi_closure",
@@ -46,6 +65,23 @@ export const SCENARIOS = [
   "S3_breakdown",
   "S4_new_orders",
   "S3_breakdown_return",
+] as const;
+
+export type EventScenarioId = (typeof EVENT_SCENARIOS)[number];
+
+/** All of them; the ones of M12 are built from the others (prepareScenario). */
+export const SCENARIOS = [
+  ...EVENT_SCENARIOS,
+  "S3_known_short",
+  "S3_known_return",
+  "S3_known_long",
+  "S3_known_wrong",
+  "S7_windows",
+  "S7_windows_retime",
+  "S7_windows_breakdown",
+  "S7_windows_new_orders",
+  "S8_limit_retime",
+  "S8_limit_new_orders",
 ] as const;
 
 export type ScenarioId = (typeof SCENARIOS)[number];
@@ -85,8 +121,123 @@ export function runBaseline(instance: BenchmarkInstance): Baseline {
   return { makespan: state.completedAtSimTime, entries, servedAt, servedBy };
 }
 
-export function buildScenario(
+/** Everything a run needs besides the strategy. */
+export interface PreparedScenario {
+  readonly instance: BenchmarkInstance;
+  readonly events: readonly OperationalEvent[];
+  readonly baseline: Baseline;
+  /** The maximum route duration of this scenario, in minutes. */
+  readonly maxRouteDuration: number;
+  /** True if it has windows or a tight limit, so that cold needs to know (M12). */
+  readonly timed: boolean;
+}
+
+export function prepareScenario(
   scenario: ScenarioId,
+  plain: BenchmarkInstance,
+  baseline: Baseline,
+): PreparedScenario {
+  const usual = { instance: plain, baseline, maxRouteDuration: DEFAULT_MAX_ROUTE_DURATION, timed: false };
+  const after = (fraction: number): number => Math.max(1, Math.round(baseline.makespan * fraction));
+  const tight = 1.05 * baseline.makespan;
+  switch (scenario) {
+    case "S3_known_short":
+      return { ...usual, events: repairKnown(plain, baseline, after(0.1), after(0.1)) };
+    case "S3_known_return":
+      return { ...usual, events: repairKnown(plain, baseline, null, null) };
+    case "S3_known_long":
+      return { ...usual, events: repairKnown(plain, baseline, after(0.6), after(0.6)) };
+    case "S3_known_wrong":
+      return { ...usual, events: repairKnown(plain, baseline, after(0.6), after(0.25)) };
+    case "S7_windows":
+      return withWindows("S1_none", plain, baseline);
+    case "S7_windows_retime":
+      return withWindows("S2_retime", plain, baseline);
+    case "S7_windows_breakdown":
+      return withWindows("S3_breakdown", plain, baseline);
+    case "S7_windows_new_orders":
+      return withWindows("S4_new_orders", plain, baseline);
+    case "S8_limit_retime":
+      return { ...usual, maxRouteDuration: tight, timed: true, events: buildScenario("S2_retime", plain, baseline) };
+    case "S8_limit_new_orders":
+      return { ...usual, maxRouteDuration: tight, timed: true, events: buildScenario("S4_new_orders", plain, baseline) };
+    default:
+      return { ...usual, events: buildScenario(scenario, plain, baseline) };
+  }
+}
+
+/**
+ * S3_breakdown_return with the repair lasting `actual` minutes and announced as
+ * `expected`; null keeps the scenario's own repair time.
+ */
+function repairKnown(
+  instance: BenchmarkInstance,
+  baseline: Baseline,
+  actual: number | null,
+  expected: number | null,
+): readonly OperationalEvent[] {
+  const events = buildScenario("S3_breakdown_return", instance, baseline);
+  const [breakdown, repair] = events;
+  if (breakdown?.type !== "vehicle_broken_down" || repair?.type !== "vehicle_available") {
+    throw new Error("S3_breakdown_return should be one breakdown and one repair");
+  }
+  const own = repair.effectiveTime - breakdown.effectiveTime;
+  return [
+    { ...breakdown, expectedRepairDuration: expected ?? own },
+    { ...repair, effectiveTime: breakdown.effectiveTime + (actual ?? own) },
+  ];
+}
+
+/** Windows on every second order, a static plan that knows them, then the events. */
+function withWindows(
+  events: EventScenarioId,
+  plain: BenchmarkInstance,
+  baseline: Baseline,
+): PreparedScenario {
+  const random = createRandom(plain.seed * 15485863 + plain.tier.charCodeAt(0));
+  const width = 0.2 * baseline.makespan;
+  const orders = plain.orders.map((order, index): Order => {
+    if (index % 2 === 1) {
+      return order;
+    }
+    const centre =
+      (baseline.servedAt.get(order.id) ?? 0) + (2 * random() - 1) * 0.15 * baseline.makespan;
+    const earliest = Math.max(0, Math.round(centre - width / 2));
+    return { ...order, window: { earliest, latest: Math.max(earliest, Math.round(centre + width / 2)) } };
+  });
+  const plan = buildStaticPlan(plain.buildGraph(), plain.depot, orders, plain.vehicles, {
+    time: {
+      serviceTimePerStop: 0,
+      maxRouteDuration: DEFAULT_MAX_ROUTE_DURATION,
+      latenessWeight: DEFAULT_LATENESS_WEIGHT,
+    },
+  });
+  if (plan.unassigned.length > 0 || !plan.feasibility.feasible) {
+    throw new Error(`No complete plan with windows for tier ${plain.tier} seed ${String(plain.seed)}`);
+  }
+  const instance: BenchmarkInstance = Object.freeze({
+    ...plain,
+    orders: Object.freeze(orders),
+    staticRoutes: plan.routes,
+  });
+  const own = runBaseline(instance);
+  return {
+    instance,
+    baseline: own,
+    maxRouteDuration: DEFAULT_MAX_ROUTE_DURATION,
+    timed: true,
+    events: buildScenario(events, instance, own).map((event) => {
+      if (event.type !== "order_created") {
+        return event;
+      }
+      const earliest = Math.round(event.effectiveTime + (0.1 + 0.2 * random()) * own.makespan);
+      return { ...event, window: { earliest, latest: Math.round(earliest + width) } };
+    }),
+  };
+}
+
+export function buildScenario(
+  scenario: EventScenarioId,
   instance: BenchmarkInstance,
   baseline: Baseline,
 ): readonly OperationalEvent[] {

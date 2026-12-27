@@ -8,6 +8,14 @@ import {
   type SequenceScore,
   type SequenceStop,
 } from "./sequenceOptimizer.js";
+import {
+  projectRoute,
+  TIME_TOLERANCE,
+  tripDeadline,
+  windowsOf,
+  type RouteProjection,
+  type TimeRules,
+} from "./schedule.js";
 import { shortestPath } from "./shortestPath.js";
 import type {
   RouteProgressSnapshot,
@@ -42,6 +50,13 @@ import type { Order, RoadEdge, Vehicle } from "./types.js";
  * edge in its modifiable suffix) and for which no held order can be
  * re-inserted is left alone (PLAN_ALREADY_FEASIBLE), even if a cheaper order
  * exists. Orders never move to another vehicle.
+ *
+ * Time (M12, only with `time`): lateness is part of the cost, and the route has
+ * to end within the maximum route duration. Orders that do not fit into it are
+ * taken off and reported as `outOfTime`, not as dropped: they can be reached,
+ * just not by this vehicle in time. A route that misses the limit although it
+ * need not is not "already feasible". With `reduceLateness` a feasible route
+ * that is late somewhere is also changed if this lowers its cost.
  */
 
 export interface FallbackInput extends SequenceLimits {
@@ -73,6 +88,10 @@ export interface FallbackInput extends SequenceLimits {
    * none, which leaves every other behaviour unchanged.
    */
   readonly excludedOrderIds?: readonly string[];
+  /** Windows, lateness and the route limit (M12). Left out: ignored. */
+  readonly time?: TimeRules | undefined;
+  /** See the module doc (M12). Default false. */
+  readonly reduceLateness?: boolean;
 }
 
 interface FallbackBase {
@@ -95,6 +114,8 @@ export type FallbackPlan =
       readonly reinserted: readonly string[];
       /** Held orders that still cannot be served. */
       readonly stillHeld: readonly string[];
+      /** With `time`: remaining or held orders it cannot serve in time (M12). */
+      readonly outOfTime?: readonly string[];
       /** Excluded (cancelled) orders taken off the route; see excludedOrderIds. */
       readonly removed: readonly string[];
       readonly initialScore: SequenceScore;
@@ -109,6 +130,8 @@ export type FallbackPlan =
       readonly kind: "unchanged";
       readonly reason: "NOTHING_MODIFIABLE" | "PLAN_ALREADY_FEASIBLE";
       readonly stillHeld: readonly string[];
+      /** With `time`: held orders it can reach again, but not in time (M12). */
+      readonly outOfTime?: readonly string[];
     })
   | (FallbackBase & {
       readonly kind: "failed";
@@ -153,7 +176,13 @@ export function planFallback(input: FallbackInput): FallbackResult {
   }
   const boundary = boundaryResult.boundary;
   if (boundary === null) {
-    return ok({ ...base, kind: "unchanged", reason: "NOTHING_MODIFIABLE", stillHeld: held });
+    return ok({
+      ...base,
+      kind: "unchanged",
+      reason: "NOTHING_MODIFIABLE",
+      stillHeld: held,
+      ...(input.time === undefined ? {} : { outOfTime: [] }),
+    });
   }
 
   const b = boundary.modifiableFrom.legIndex;
@@ -172,8 +201,35 @@ export function planFallback(input: FallbackInput): FallbackResult {
     if (order === undefined || !graph.hasNode(order.nodeId)) {
       return inconsistent(`Order ${orderId} is unknown or not on the graph`);
     }
-    stops.push({ id: orderId, nodeId: order.nodeId });
+    stops.push(
+      input.time === undefined
+        ? { id: orderId, nodeId: order.nodeId }
+        : { id: orderId, nodeId: order.nodeId, window: order.window },
+    );
   }
+
+  const { time } = input;
+  const projection =
+    time === undefined
+      ? null
+      : projectRoute({
+          route,
+          state,
+          boundary: boundary.modifiableFrom,
+          simTime: snapshot.simTime,
+          graph,
+          windows: windowsOf(input.orders),
+          serviceTimePerStop: time.serviceTimePerStop,
+        });
+  const timing =
+    time === undefined || projection === null || projection.decisionTime === null
+      ? undefined
+      : {
+          startTime: projection.decisionTime,
+          deadline: tripDeadline(state, snapshot.simTime, time),
+          serviceTimePerStop: time.serviceTimePerStop,
+          latenessWeight: time.latenessWeight,
+        };
 
   const matrix = buildCostMatrix({
     graph,
@@ -186,6 +242,7 @@ export function planFallback(input: FallbackInput): FallbackResult {
     endNodeId: route.depotNodeId,
     stops: input.start === "cold" ? nearestNeighbourOrder(decision, stops, cost) : stops,
     cost,
+    timing,
     ...(input.moves === undefined ? {} : { moves: input.moves }),
     ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
     ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),
@@ -201,18 +258,29 @@ export function planFallback(input: FallbackInput): FallbackResult {
   }
 
   const chosen = new Set(sequence.order);
+  const outOfTime = Object.freeze([...sequence.outOfTime].sort(compareIds));
+  const late = time === undefined ? {} : { outOfTime };
   const reinserted = held.filter((id) => chosen.has(id));
-  const stillHeld = held.filter((id) => !chosen.has(id));
-  const dropped = remaining.filter((id) => !chosen.has(id));
+  const stillHeld = held.filter((id) => !chosen.has(id) && !outOfTime.includes(id));
+  const dropped = remaining.filter((id) => !chosen.has(id) && !outOfTime.includes(id));
 
-  // Churn guard: a feasible committed plan is only changed to re-insert.
+  // Churn guard: a feasible committed plan is only changed to re-insert, or
+  // for the two time reasons of M12.
   if (
     (input.churnGuard ?? true) &&
     reinserted.length === 0 &&
     removed.length === 0 &&
-    !suffixHasClosedEdge(route, b, kept, graph)
+    !suffixHasClosedEdge(route, b, kept, graph) &&
+    !(timing !== undefined && projection !== null &&
+      (missesLimit(projection, timing.startTime + cost(decision, route.depotNodeId), timing.deadline) ||
+        (input.reduceLateness === true &&
+          projection.latenessAfterDecision > TIME_TOLERANCE &&
+          sequence.score.cost <
+            projection.travelAfterDecision +
+              timing.latenessWeight * projection.latenessAfterDecision -
+              TIME_TOLERANCE)))
   ) {
-    return ok({ ...base, kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE", stillHeld });
+    return ok({ ...base, kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE", stillHeld, ...late });
   }
 
   const nodeOf = new Map(stops.map((s) => [s.id, s.nodeId]));
@@ -222,11 +290,11 @@ export function planFallback(input: FallbackInput): FallbackResult {
   }
 
   if (sameLegs(built, route)) {
-    return ok({ ...base, kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE", stillHeld });
+    return ok({ ...base, kind: "unchanged", reason: "PLAN_ALREADY_FEASIBLE", stillHeld, ...late });
   }
 
   const heldAfter = new Map<string, string>();
-  for (const id of [...stillHeld, ...dropped]) {
+  for (const id of [...stillHeld, ...dropped, ...outOfTime]) {
     heldAfter.set(id, route.vehicleId);
   }
   const report = checkFleetInvariants({
@@ -263,6 +331,7 @@ export function planFallback(input: FallbackInput): FallbackResult {
     dropped: Object.freeze(dropped),
     reinserted: Object.freeze(reinserted),
     stillHeld: Object.freeze(stillHeld),
+    ...late,
     removed: Object.freeze(removed),
     initialScore: sequence.initialScore,
     score: sequence.score,
@@ -272,6 +341,18 @@ export function planFallback(input: FallbackInput): FallbackResult {
     expectedRoute: route,
     expectedVehicleState: state,
   });
+}
+
+/**
+ * True if the route ends after its deadline although driving straight home
+ * would end in time, or at least earlier.
+ */
+export function missesLimit(
+  projection: Pick<RouteProjection, "returnTime">,
+  earliestReturn: number,
+  deadline: number,
+): boolean {
+  return projection.returnTime > Math.max(deadline, earliestReturn) + TIME_TOLERANCE;
 }
 
 /** The route with legs from `b` rebuilt for `orderIds`, or a problem. */

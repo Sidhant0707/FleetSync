@@ -6,6 +6,13 @@ import type {
   Vehicle,
 } from "./types.js";
 import type { FeasibilityResult } from "./feasibility.js";
+import { TIME_TOLERANCE, type TimeRules } from "./schedule.js";
+import {
+  cheapestPosition,
+  planFeasibleSequence,
+  scoreSequence,
+  type SequenceStop,
+} from "./sequenceOptimizer.js";
 import {
   buildCostMatrix,
   getCost,
@@ -22,7 +29,9 @@ export type UnassignedReason =
   | "CANCELLED"
   | "UNREACHABLE"
   | "DEMAND_EXCEEDS_CAPACITY"
-  | "NO_VEHICLE_AVAILABLE";
+  | "NO_VEHICLE_AVAILABLE"
+  /** M12: no vehicle can serve it and be back within the route limit. */
+  | "ROUTE_TOO_LONG";
 
 export interface UnassignedOrder {
   readonly orderId: string;
@@ -33,6 +42,24 @@ export interface StaticPlanResult {
   readonly routes: readonly Route[];
   readonly unassigned: readonly UnassignedOrder[];
   readonly feasibility: FeasibilityResult;
+}
+
+/**
+ * Optional second half of the static optimizer (M12): every Clarke-Wright route
+ * is improved with 2-opt and Or-opt, both within the route.
+ */
+export interface StaticPlanOptions {
+  /** Improve travel time. Implied by `time`. Default false. */
+  readonly improve?: boolean;
+  /**
+   * Improve travel time plus weighted lateness, and keep the maximum route
+   * duration. An order that does not fit into its route in time is moved to the
+   * route where it costs least, or to a vehicle without one; if it fits nowhere
+   * it is unassigned (ROUTE_TOO_LONG).
+   */
+  readonly time?: TimeRules;
+  /** When the vehicles leave. Matters only with `time`. Default 0. */
+  readonly startTime?: number;
 }
 
 /**
@@ -47,16 +74,14 @@ export interface StaticPlanResult {
  * -> reachability filter
  * -> Clarke-Wright
  * -> deterministic vehicle assignment
+ * -> optional improvement of every route (M12, see StaticPlanOptions)
  * -> Route construction
  * -> final plan feasibility validation
  *
  * Unassigned orders are a valid outcome.
  *
- * This milestone does not implement:
- * - 2-opt
- * - Or-opt
+ * This function does not implement:
  * - dynamic re-optimization
- * - time-window optimization
  * - heterogeneous vehicle capacities
  * - API/database/WebSocket logic
  */
@@ -65,6 +90,7 @@ export function buildStaticPlan(
   depot: Depot,
   orders: readonly Order[],
   vehicles: readonly Vehicle[],
+  options: StaticPlanOptions = {},
 ): StaticPlanResult {
   const unassigned: UnassignedOrder[] = [];
 
@@ -278,17 +304,36 @@ export function buildStaticPlan(
   }
 
   /*
+   * Step 12b (M12, optional): improve the order of stops of every route.
+   */
+  let tours = assigned.map(({ vehicleId, chain }) => ({ vehicleId, orders: chain.stops }));
+  if (options.improve === true || options.time !== undefined) {
+    const improved = improveTours({
+      tours,
+      vehicleIds: eligibleVehicles.map((vehicle) => vehicle.id),
+      capacity: commonCapacity,
+      depotNodeId: depot.nodeId,
+      cost: (from, to) => getCost(costs, from, to)?.distance ?? Number.POSITIVE_INFINITY,
+      options,
+    });
+    tours = improved.tours;
+    for (const orderId of improved.tooLong) {
+      unassigned.push({ orderId, reason: "ROUTE_TOO_LONG" });
+    }
+  }
+
+  /*
    * Step 13: convert each assigned chain into the existing Route shape.
    *
    * Route sequence numbers are intentionally 1-based.
    */
-  const routes: Route[] = assigned.map(
-    ({ vehicleId, chain }) => ({
+  const routes: Route[] = tours.map(
+    ({ vehicleId, orders: stops }) => ({
       id: `route-${vehicleId}`,
       vehicleId,
       version: 1,
       stops: Object.freeze(
-        chain.stops.map((stop, index) => ({
+        stops.map((stop, index) => ({
           orderId: stop.id,
           sequenceNo: index + 1,
         })),
@@ -318,6 +363,87 @@ export function buildStaticPlan(
       sortUnassigned(unassigned),
     ),
     feasibility,
+  };
+}
+
+interface Tour {
+  readonly vehicleId: string;
+  readonly orders: readonly Order[];
+}
+
+/** See StaticPlanOptions (M12). Pure and deterministic. */
+function improveTours(input: {
+  readonly tours: readonly Tour[];
+  readonly vehicleIds: readonly string[];
+  readonly capacity: number;
+  readonly depotNodeId: string;
+  readonly cost: (from: string, to: string) => number;
+  readonly options: StaticPlanOptions;
+}): { readonly tours: Tour[]; readonly tooLong: readonly string[] } {
+  const { depotNodeId, cost, options } = input;
+  const { time, startTime = 0 } = options;
+  const ends = {
+    startNodeId: depotNodeId,
+    endNodeId: depotNodeId,
+    cost,
+    timing:
+      time === undefined
+        ? undefined
+        : {
+            startTime,
+            deadline: startTime + time.maxRouteDuration,
+            serviceTimePerStop: time.serviceTimePerStop,
+            latenessWeight: time.latenessWeight,
+          },
+  };
+  const byId = new Map(input.tours.flatMap((tour) => tour.orders.map((o) => [o.id, o] as const)));
+  const stopOf = (o: Order): SequenceStop => ({ id: o.id, nodeId: o.nodeId, window: o.window });
+  const improve = (orders: readonly Order[]): { orders: Order[]; left: readonly string[] } => {
+    const found = planFeasibleSequence({ ...ends, stops: orders.map(stopOf) });
+    return { orders: found.order.map((id) => byId.get(id) as Order), left: found.outOfTime };
+  };
+
+  const tours = new Map<string, readonly Order[]>();
+  const homeless: string[] = [];
+  for (const { vehicleId, orders } of input.tours) {
+    const { orders: better, left } = improve(orders);
+    tours.set(vehicleId, better);
+    homeless.push(...left);
+  }
+
+  const tooLong: string[] = [];
+  for (const orderId of homeless.sort(compareIds)) {
+    const order = byId.get(orderId) as Order;
+    let best: { vehicleId: string; extra: number; orders: readonly Order[] } | null = null;
+    for (const vehicleId of input.vehicleIds) {
+      const orders = tours.get(vehicleId) ?? [];
+      const demand = orders.reduce((sum, o) => sum + o.demand, order.demand);
+      if (demand > input.capacity) {
+        continue;
+      }
+      const stops = orders.map(stopOf);
+      const before = scoreSequence(depotNodeId, depotNodeId, stops, cost, ends.timing);
+      const place = cheapestPosition(ends, stops, stopOf(order));
+      const extra = place.score.cost - before.cost;
+      const tooLate = (place.score.overtime ?? 0) > (before.overtime ?? 0) + TIME_TOLERANCE;
+      if (tooLate || place.score.infiniteLegs > 0 || (best !== null && extra >= best.extra)) {
+        continue;
+      }
+      best = { vehicleId, extra, orders: place.stops.map((stop) => byId.get(stop.id) as Order) };
+    }
+    if (best === null) {
+      tooLong.push(orderId);
+    } else {
+      tours.set(best.vehicleId, improve(best.orders).orders);
+    }
+  }
+
+  return {
+    tours: input.vehicleIds.flatMap((vehicleId) => {
+      const orders = tours.get(vehicleId) ?? [];
+      return orders.length === 0 ? [] : [{ vehicleId, orders }];
+    }),
+    tooLong,
   };
 }
 

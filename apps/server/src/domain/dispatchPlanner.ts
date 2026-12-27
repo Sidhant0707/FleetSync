@@ -2,7 +2,23 @@ import { nearestNeighbourOrder } from "./fallbackPlanner.js";
 import { expectedLegKind } from "./fleetInvariants.js";
 import type { RoadGraph } from "./RoadGraph.js";
 import type { ExpandedRoute, RouteLeg } from "./routeExpansion.js";
-import { planFeasibleSequence, type SequenceLimits, type SequenceStop } from "./sequenceOptimizer.js";
+import {
+  TIME_TOLERANCE,
+  UNUSED_VEHICLE_COST,
+  type TimeRules,
+} from "./schedule.js";
+import {
+  cheapestPosition,
+  isBetter,
+  planFeasibleSequence,
+  scoreSequence,
+  unavoidableOvertime,
+  type CostFunction,
+  type SequenceLimits,
+  type SequenceScore,
+  type SequenceStop,
+  type SequenceTiming,
+} from "./sequenceOptimizer.js";
 import { shortestPath } from "./shortestPath.js";
 import type { RouteProgressSnapshot } from "./simulation.js";
 import { buildCostMatrix, getCost } from "./travelCost.js";
@@ -32,6 +48,12 @@ import type { Order, Vehicle } from "./types.js";
  *      Sending it out for the first order and inserting the rest would let it
  *      commit to its first road too early.
  *
+ * Time (M12, only with `time`): the trip has to end within the maximum route
+ * duration, counted from now. If everything that fits the vehicle is on time in
+ * one trip, that is the trip, exactly as without time. Otherwise it is built
+ * order by order (`fillTrip`), and an order that would be late is left to
+ * another vehicle at the depot if a trip of its own is cheaper.
+ *
  * Deterministic: no clock, randomness or I/O.
  */
 
@@ -47,7 +69,16 @@ export interface DispatchInput extends SequenceLimits {
   /** Unassigned orders waiting for a vehicle. */
   readonly waitingOrderIds: readonly string[];
   /** Which vehicles at the depot may go. Default: only parked ones. */
-  readonly candidates?: { readonly parked: boolean; readonly home: boolean };
+  readonly candidates?: DepotCandidates;
+  /** Windows, lateness and the route limit (M12). Left out: ignored. */
+  readonly time?: TimeRules | undefined;
+}
+
+export interface DepotCandidates {
+  /** Vehicles that never left. */
+  readonly parked: boolean;
+  /** Vehicles that are back from their last trip. */
+  readonly home: boolean;
 }
 
 export type DispatchPlan =
@@ -76,20 +107,7 @@ export function planDispatch(input: DispatchInput): DispatchResult {
   }
   const waiting = resolved.orders;
 
-  const { parked: useParked, home: useHome } = input.candidates ?? { parked: true, home: false };
-  const routed = new Set(snapshot.routes.map((r) => r.vehicleId));
-  const home = new Set(
-    (snapshot.vehicleStates ?? []).filter((s) => s.phase === "completed").map((s) => s.vehicleId),
-  );
-  const atDepot = input.vehicles
-    .filter(
-      (v) =>
-        v.status !== "broken_down" &&
-        ((useParked && !routed.has(v.id)) || (useHome && home.has(v.id))),
-    )
-    .sort(
-      (a, b) => Number(home.has(b.id)) - Number(home.has(a.id)) || compareIds(a.id, b.id),
-    );
+  const atDepot = vehiclesAtDepot(input);
   if (atDepot.length === 0) {
     return none("NO_VEHICLE_AT_DEPOT");
   }
@@ -99,34 +117,47 @@ export function planDispatch(input: DispatchInput): DispatchResult {
     (o) => Number.isFinite(cost(depotNodeId, o.nodeId)) && Number.isFinite(cost(o.nodeId, depotNodeId)),
   );
 
-  let best: { readonly vehicleId: string; readonly load: readonly Order[] } | null = null;
+  let best: { readonly vehicle: Vehicle; readonly load: readonly Order[] } | null = null;
   for (const vehicle of atDepot) {
     const load = takeWhatFits(servable, vehicle.capacity);
     if (load.length > (best?.load.length ?? 0)) {
-      best = { vehicleId: vehicle.id, load };
+      best = { vehicle, load };
     }
   }
   if (best === null) {
     return none("NO_SERVABLE_ORDER");
   }
 
-  const stops: SequenceStop[] = best.load.map((o) => ({ id: o.id, nodeId: o.nodeId }));
-  const sequence = planFeasibleSequence({
+  const { time } = input;
+  const { vehicle } = best;
+  const others = atDepot.filter((v) => v !== vehicle);
+  const stops = fillTrip({
+    ...input,
+    orders: servable,
+    freeCapacity: vehicle.capacity,
     startNodeId: depotNodeId,
     endNodeId: depotNodeId,
-    stops: nearestNeighbourOrder(depotNodeId, stops, cost),
     cost,
-    ...(input.moves === undefined ? {} : { moves: input.moves }),
-    ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
-    ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),
+    ...(time === undefined
+      ? {}
+      : {
+          timing: {
+            startTime: snapshot.simTime,
+            deadline: snapshot.simTime + time.maxRouteDuration,
+            serviceTimePerStop: time.serviceTimePerStop,
+            latenessWeight: time.latenessWeight,
+          },
+          separately: (order: Order) =>
+            separateTripCost({ order, depotNodeId, cost, simTime: snapshot.simTime, time, vehicles: others, snapshot }),
+        }),
   });
-  if (sequence.order.length === 0) {
-    return none("NO_SERVABLE_ORDER"); // unreachable: every stop is servable alone
+  if (stops.length === 0) {
+    return none("NO_SERVABLE_ORDER"); // with a route limit: every trip is too long
   }
 
   const route = freezeRoute({
-    routeId: newRouteId(best.vehicleId, snapshot),
-    vehicleId: best.vehicleId,
+    routeId: newRouteId(vehicle.id, snapshot),
+    vehicleId: vehicle.id,
     version: 1,
     depotNodeId,
     legs: legsThrough({
@@ -136,20 +167,83 @@ export function planDispatch(input: DispatchInput): DispatchResult {
       legStartNodeId: depotNodeId,
       drivenEdgeIds: [],
       startNodeId: depotNodeId,
-      stops: sequence.order.map((id) => stops.find((s) => s.id === id) as SequenceStop),
+      stops,
     }),
   });
   return Object.freeze({
     ok: true,
     plan: Object.freeze({
       kind: "dispatch",
-      vehicleId: best.vehicleId,
+      vehicleId: vehicle.id,
       route,
-      sequence: Object.freeze([...sequence.order]),
+      sequence: Object.freeze(stops.map((stop) => stop.id)),
       cost: route.totalTravelTime,
       expectedSimTime: snapshot.simTime,
     }),
   });
+}
+
+/**
+ * The vehicles at the depot that may go: not broken down, and parked or home as
+ * the candidates say. Home ones first, then by ID.
+ */
+export function vehiclesAtDepot(
+  input: Pick<DispatchInput, "vehicles" | "candidates"> & {
+    readonly snapshot: DispatchInput["snapshot"];
+  },
+): readonly Vehicle[] {
+  const { snapshot } = input;
+  const { parked: useParked, home: useHome } = input.candidates ?? { parked: true, home: false };
+  const routed = new Set(snapshot.routes.map((r) => r.vehicleId));
+  const home = new Set(
+    (snapshot.vehicleStates ?? []).filter((s) => s.phase === "completed").map((s) => s.vehicleId),
+  );
+  return input.vehicles
+    .filter(
+      (v) =>
+        v.status !== "broken_down" &&
+        ((useParked && !routed.has(v.id)) || (useHome && home.has(v.id))),
+    )
+    .sort(
+      (a, b) => Number(home.has(b.id)) - Number(home.has(a.id)) || compareIds(a.id, b.id),
+    );
+}
+
+/** When a vehicle has to leave the depot to be at the order as its window opens (M12). */
+export function latestUsefulDeparture(order: Order, travelTime: number): number {
+  return order.window === undefined ? Number.NEGATIVE_INFINITY : order.window.earliest - travelTime;
+}
+
+/**
+ * What a trip for this order alone costs (M12): its travel, its weighted
+ * lateness if a vehicle leaves now (leaving later to avoid a wait would not
+ * make it later than that), and UNUSED_VEHICLE_COST if every available vehicle has not been used before.
+ * Infinite if no vehicle is available, or the trip is longer than allowed.
+ */
+export function separateTripCost(input: {
+  readonly order: Order;
+  readonly depotNodeId: string;
+  readonly cost: CostFunction;
+  readonly simTime: number;
+  readonly time: TimeRules;
+  /** The vehicles that could make the trip. */
+  readonly vehicles: readonly Vehicle[];
+  readonly snapshot: Pick<RouteProgressSnapshot, "routes">;
+}): number {
+  const { order, time } = input;
+  const able = input.vehicles.filter((v) => order.demand <= v.capacity);
+  const out = input.cost(input.depotNodeId, order.nodeId);
+  const travel = out + input.cost(order.nodeId, input.depotNodeId);
+  if (
+    able.length === 0 ||
+    !Number.isFinite(travel) ||
+    travel + time.serviceTimePerStop > time.maxRouteDuration + TIME_TOLERANCE
+  ) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const late = order.window === undefined ? 0 : Math.max(0, input.simTime + out - order.window.latest);
+  const used = able.some((v) => input.snapshot.routes.some((r) => r.vehicleId === v.id));
+  return travel + time.latenessWeight * late + (used ? 0 : UNUSED_VEHICLE_COST);
 }
 
 /** `route-<vehicle>`, then `route-<vehicle>-trip2`, ...; never one in use. */
@@ -209,6 +303,107 @@ export function takeWhatFits(orders: readonly Order[], freeCapacity: number): re
     }
   }
   return load;
+}
+
+/**
+ * Chooses and orders the stops of one trip that starts now. Orders are offered
+ * in the given order and must all be reachable on their own.
+ *
+ * Without `timing`: everything that fits, from a nearest-neighbour start, with
+ * the bounded search (M10). With it (M12) that is still the answer if nobody is
+ * late and the deadline holds. Otherwise the trip is built again one order at a
+ * time, each at its cheapest place. An order that would miss the deadline is
+ * left out; so is one that adds lateness if `separately` serves it for less.
+ *
+ * `previousOrder` is another starting point for the search: orders that were
+ * planned before, in that sequence (a repaired vehicle's own ones).
+ */
+export function fillTrip(
+  input: SequenceLimits & {
+    readonly orders: readonly Order[];
+    readonly freeCapacity: number;
+    readonly startNodeId: string;
+    readonly endNodeId: string;
+    readonly cost: CostFunction;
+    readonly timing?: SequenceTiming | undefined;
+    readonly separately?: ((order: Order) => number) | undefined;
+    readonly previousOrder?: readonly string[] | undefined;
+  },
+): readonly SequenceStop[] {
+  const { orders, freeCapacity, startNodeId, endNodeId, cost, timing } = input;
+  const stopOf = (o: Order): SequenceStop =>
+    timing === undefined ? { id: o.id, nodeId: o.nodeId } : { id: o.id, nodeId: o.nodeId, window: o.window };
+  const search = (stops: readonly SequenceStop[]): Trip => {
+    const found = planFeasibleSequence({
+      startNodeId,
+      endNodeId,
+      stops,
+      cost,
+      timing,
+      ...(input.moves === undefined ? {} : { moves: input.moves }),
+      ...(input.maxPasses === undefined ? {} : { maxPasses: input.maxPasses }),
+      ...(input.maxEvaluations === undefined ? {} : { maxEvaluations: input.maxEvaluations }),
+    });
+    return {
+      stops: found.order.map((id) => stops.find((s) => s.id === id) as SequenceStop),
+      score: found.score,
+    };
+  };
+
+  const stops = takeWhatFits(orders, freeCapacity).map(stopOf);
+  let all = search(nearestNeighbourOrder(startNodeId, stops, cost));
+  const previous = input.previousOrder ?? [];
+  if (previous.length > 0) {
+    const place = (stop: SequenceStop): number => {
+      const index = previous.indexOf(stop.id);
+      return index < 0 ? previous.length : index;
+    };
+    all = betterTrip(all, search([...stops].sort((a, b) => place(a) - place(b))));
+  }
+  if (
+    timing === undefined ||
+    (all.stops.length === stops.length && (all.score.lateness ?? 0) <= TIME_TOLERANCE)
+  ) {
+    return all.stops;
+  }
+
+  const limit = unavoidableOvertime(input) + TIME_TOLERANCE;
+  let trip: Trip = { stops: [], score: scoreSequence(startNodeId, endNodeId, [], cost, timing) };
+  let demand = 0;
+  let leftToOthers = false;
+  for (const order of orders) {
+    if (demand + order.demand > freeCapacity) {
+      continue;
+    }
+    const place = cheapestPosition(input, trip.stops, stopOf(order));
+    if (place.score.infiniteLegs > 0 || (place.score.overtime ?? 0) > limit) {
+      continue;
+    }
+    const lateness = (place.score.lateness ?? 0) - (trip.score.lateness ?? 0);
+    const extra = place.score.cost - trip.score.cost;
+    if (lateness > TIME_TOLERANCE && (input.separately?.(order) ?? Number.POSITIVE_INFINITY) < extra - TIME_TOLERANCE) {
+      leftToOthers = true;
+      continue;
+    }
+    trip = place;
+    demand += order.demand;
+  }
+  trip = search(trip.stops);
+  // On a tie the second trip, which respects the order in which orders are offered.
+  return leftToOthers ? trip.stops : betterTrip(trip, all).stops;
+}
+
+interface Trip {
+  readonly stops: readonly SequenceStop[];
+  readonly score: SequenceScore;
+}
+
+/** More stops first, then the better score; ties: `a`. */
+function betterTrip(a: Trip, b: Trip): Trip {
+  if (a.stops.length !== b.stops.length) {
+    return a.stops.length > b.stops.length ? a : b;
+  }
+  return isBetter(b.score, a.score) ? b : a;
 }
 
 /**

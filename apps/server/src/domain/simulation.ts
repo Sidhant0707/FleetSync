@@ -1,11 +1,12 @@
 import type { RoadGraph } from "./RoadGraph.js";
-import type { Depot, Order, Route, Vehicle } from "./types.js";
+import type { Depot, Order, Route, SoftTimeWindow, Vehicle } from "./types.js";
 import {
   resolveRouteCommitment,
   standingPosition,
   type RouteEdgePosition,
 } from "./affectedEntities.js";
 import { checkPlanFeasibility } from "./planFeasibility.js";
+import { windowProblem } from "./schedule.js";
 import { SimulationClock } from "./simulationClock.js";
 import {
   expandRoute,
@@ -39,6 +40,12 @@ export type ClosedEdgePolicy = "stall" | "block";
 export type VehiclePhase =
   | "idle_at_depot"
   | "traveling"
+  /**
+   * Arrived at a stop before its time window opens (M12). It stays there until
+   * then and starts the service at once. The leg is completed, as while
+   * servicing, but the visit has not begun: the stop can still be cancelled.
+   */
+  | "waiting"
   | "servicing"
   /**
    * Waiting at `currentNodeId` in front of the edge at (legIndex,
@@ -95,9 +102,21 @@ export interface VehicleSimulationState {
   readonly pendingSkipOrderIds: readonly string[];
 
   readonly serviceElapsed: number;
+  /** Present only while `waiting` (M12): when the stop's window opens. */
+  readonly waitingUntil?: number;
   readonly totalTravelTime: number;
   readonly departedAtSimTime: number | null;
   readonly completedAtSimTime: number | null;
+}
+
+/** How a delivery relates to its order's time window (M12). */
+export interface DeliveryTiming {
+  readonly window: SoftTimeWindow;
+  readonly arrivedAtSimTime: number;
+  /** Time spent at the stop before the window opened. */
+  readonly waited: number;
+  /** Arrival minus the end of the window, or 0. */
+  readonly late: number;
 }
 
 export interface OrderDeliveryRecord {
@@ -107,6 +126,8 @@ export interface OrderDeliveryRecord {
   readonly routeId: string;
   readonly sequenceNo: number;
   readonly deliveredAtSimTime: number;
+  /** Present only for an order with a time window (M12). */
+  readonly timing?: DeliveryTiming;
 }
 
 export interface SimulationState {
@@ -245,7 +266,11 @@ export type StopServiceCancellationFailureReason =
   | "ORDER_IN_SERVICE";
 
 export type StopServiceCancellationResult =
-  | { readonly ok: true }
+  | {
+      readonly ok: true;
+      /** Present only if the vehicle was waiting there and left at once (M12). */
+      readonly events?: readonly SimulationEvent[];
+    }
   | {
       readonly ok: false;
       readonly reason: StopServiceCancellationFailureReason;
@@ -287,6 +312,8 @@ export type OrderAssignmentFailureReason =
   | "INVALID_ORDER_ID"
   | "UNKNOWN_ORDER"
   | "ORDER_ALREADY_REGISTERED"
+  /** M12: the window given with a new order is not valid. */
+  | "INVALID_TIME_WINDOW"
   | "ORDER_CANCELLED"
   | "ORDER_NOT_ASSIGNED_TO_VEHICLE"
   | "ORDER_ALREADY_SERVED"
@@ -447,6 +474,9 @@ interface VehicleRuntime {
   legIndex: number;
   edgeIndexInLeg: number;
   serviceElapsed: number;
+  /** The last arrival at a stop, and when its window opens if that is later (M12). */
+  arrivedAtSimTime: number;
+  waitingUntil: number;
   totalTravelTime: number;
   departedAtSimTime: number | null;
   completedAtSimTime: number | null;
@@ -474,6 +504,8 @@ export class SimulationEngine {
   readonly #graph: RoadGraph;
   readonly #depotNodeId: string;
   readonly #serviceTimePerStop: number;
+  /** Time windows of the registered orders that have one (M12). */
+  readonly #windows = new Map<string, SoftTimeWindow>();
   readonly #closedEdgePolicy: ClosedEdgePolicy;
   readonly #clock: SimulationClock;
   readonly #log = new SimulationEventLog();
@@ -534,6 +566,13 @@ export class SimulationEngine {
     const ordersMap = new Map<string, Order>();
     for (const order of options.orders) {
       ordersMap.set(order.id, order);
+      if (order.window !== undefined) {
+        const problem = windowProblem(order.window);
+        if (problem !== null) {
+          throw new Error(`Invalid time window for order ${order.id}: ${problem}`);
+        }
+        this.#windows.set(order.id, Object.freeze({ ...order.window }));
+      }
     }
 
     const depotsMap = new Map<string, Depot>([
@@ -603,7 +642,7 @@ export class SimulationEngine {
       runtimes.push(newRuntime(expanded));
 
       for (const leg of expanded.legs) {
-        transitionBudget += leg.edgeIds.length + 2;
+        transitionBudget += leg.edgeIds.length + 3;
       }
     }
 
@@ -703,9 +742,10 @@ export class SimulationEngine {
   /**
    * Registers a new order as unassigned (M8.0; used for created orders since
    * M10). Rejects an empty ID and an ID already registered in any state,
-   * cancelled included, so a cancelled ID is never reused.
+   * cancelled included, so a cancelled ID is never reused. `window` is the
+   * order's soft time window, if it has one (M12); it must be valid.
    */
-  registerOrder(orderId: string): OrderAssignmentResult {
+  registerOrder(orderId: string, window?: SoftTimeWindow): OrderAssignmentResult {
     if (typeof orderId !== "string" || orderId.length === 0) {
       return assignmentFailure("INVALID_ORDER_ID", `Invalid order ID: ${String(orderId)}`);
     }
@@ -714,6 +754,13 @@ export class SimulationEngine {
         "ORDER_ALREADY_REGISTERED",
         `Order ${orderId} is already registered`,
       );
+    }
+    if (window !== undefined) {
+      const problem = windowProblem(window);
+      if (problem !== null) {
+        return assignmentFailure("INVALID_TIME_WINDOW", `Order ${orderId}: ${problem}`);
+      }
+      this.#windows.set(orderId, Object.freeze({ ...window }));
     }
     this.#assignments.set(orderId, { state: "unassigned", vehicleId: null });
     return Object.freeze({ ok: true });
@@ -1230,6 +1277,8 @@ export class SimulationEngine {
    *   - ORDER_NOT_ON_ROUTE    no leg of the route arrives at it;
    *   - ORDER_ALREADY_PASSED  its leg was already completed (served or skipped);
    *   - ORDER_IN_SERVICE      the vehicle is servicing it right now.
+   * A vehicle that waits there for the stop's window to open (M12) has not
+   * started the service: it skips the stop and leaves at this instant.
    * A stop already pending a skip is an idempotent no-op. On success the
    * order also becomes `cancelled` in the assignment map, in the same
    * operation (M8.0): a skip is always a cancellation. Nothing changes on any
@@ -1270,7 +1319,8 @@ export class SimulationEngine {
     }
 
     // While traveling or blocked, legIndex names the leg not yet reached;
-    // while servicing, the leg just completed (handled above).
+    // while servicing, the leg just completed (handled above); while waiting,
+    // too, but that stop can still be skipped.
     if (legIndex < runtime.legIndex) {
       return cancellationFailure(
         "ORDER_ALREADY_PASSED",
@@ -1290,6 +1340,12 @@ export class SimulationEngine {
       request.orderId,
     ];
     this.#assignments.set(request.orderId, { state: "cancelled", vehicleId: null });
+    if (runtime.phase === "waiting" && legIndex === runtime.legIndex) {
+      const from = this.#log.size;
+      this.#skipStop(runtime, this.#requireLeg(runtime), request.orderId);
+      this.#settle();
+      return Object.freeze({ ok: true, events: this.#log.since(from) });
+    }
     return Object.freeze({ ok: true });
   }
 
@@ -1664,6 +1720,11 @@ export class SimulationEngine {
     return this.#log.since(from);
   }
 
+  /** Simulation-time units spent at each stop before the order is served. */
+  get serviceTimePerStop(): number {
+    return this.#serviceTimePerStop;
+  }
+
   get closedEdgePolicy(): ClosedEdgePolicy {
     return this.#closedEdgePolicy;
   }
@@ -1771,6 +1832,12 @@ export class SimulationEngine {
       return this.#serviceTimePerStop - runtime.serviceElapsed;
     }
 
+    if (runtime.phase === "waiting") {
+      // An instant, not a duration: the window opens at the same time however
+      // the way there is split into steps.
+      return runtime.waitingUntil - this.#clock.simTime;
+    }
+
     return Number.POSITIVE_INFINITY;
   }
 
@@ -1809,6 +1876,10 @@ export class SimulationEngine {
         runtime.edgeElapsed = completesNow ? duration : runtime.edgeElapsed + step;
         runtime.totalTravelTime += applied;
         continue;
+      }
+
+      if (runtime.phase === "waiting") {
+        continue; // only the clock moves
       }
 
       runtime.serviceElapsed = completesNow
@@ -1876,6 +1947,11 @@ export class SimulationEngine {
   #stepVehicle(runtime: VehicleRuntime): void {
     if (runtime.phase === "traveling") {
       this.#completeEdge(runtime);
+      return;
+    }
+
+    if (runtime.phase === "waiting") {
+      runtime.phase = "servicing"; // the window is open
       return;
     }
 
@@ -1947,6 +2023,7 @@ export class SimulationEngine {
 
     runtime.servedOrderIds.push(orderId);
     this.#deliveredBy.set(orderId, runtime.vehicleId);
+    const window = this.#windows.get(orderId);
     this.#deliveries.push({
       orderId,
       nodeId: leg.toNodeId,
@@ -1954,6 +2031,16 @@ export class SimulationEngine {
       routeId: runtime.expanded.routeId,
       sequenceNo,
       deliveredAtSimTime: this.#clock.simTime,
+      ...(window === undefined
+        ? {}
+        : {
+            timing: Object.freeze({
+              window,
+              arrivedAtSimTime: runtime.arrivedAtSimTime,
+              waited: Math.max(0, window.earliest - runtime.arrivedAtSimTime),
+              late: Math.max(0, runtime.arrivedAtSimTime - window.latest),
+            }),
+          }),
     });
 
     runtime.serviceElapsed = 0;
@@ -2103,8 +2190,26 @@ export class SimulationEngine {
       return;
     }
 
-    runtime.phase = "servicing";
     runtime.serviceElapsed = 0;
+    runtime.arrivedAtSimTime = this.#clock.simTime;
+
+    const opens = this.#windows.get(leg.arrivalOrderId)?.earliest;
+    if (opens !== undefined && opens > this.#clock.simTime) {
+      runtime.phase = "waiting";
+      runtime.waitingUntil = opens;
+      this.#emit({
+        simTime: this.#clock.simTime,
+        type: "vehicle.waiting",
+        vehicleId: runtime.vehicleId,
+        routeId: runtime.expanded.routeId,
+        orderId: leg.arrivalOrderId,
+        nodeId: leg.toNodeId,
+        untilSimTime: opens,
+      });
+      return;
+    }
+
+    runtime.phase = "servicing";
   }
 
   /**
@@ -2195,7 +2300,7 @@ export class SimulationEngine {
     let budget = 0;
     for (const runtime of this.#runtimes) {
       for (const leg of runtime.expanded.legs) {
-        budget += leg.edgeIds.length + 2;
+        budget += leg.edgeIds.length + 3;
       }
     }
 
@@ -2243,6 +2348,7 @@ export class SimulationEngine {
       skippedOrderIds: Object.freeze([...runtime.skippedOrderIds]),
       pendingSkipOrderIds: Object.freeze([...runtime.pendingSkipOrderIds]),
       serviceElapsed: runtime.serviceElapsed,
+      ...(runtime.phase === "waiting" ? { waitingUntil: runtime.waitingUntil } : {}),
       totalTravelTime: runtime.totalTravelTime,
       departedAtSimTime: runtime.departedAtSimTime,
       completedAtSimTime: runtime.completedAtSimTime,
@@ -2263,6 +2369,8 @@ function newRuntime(expanded: ExpandedRoute): VehicleRuntime {
     legIndex: 0,
     edgeIndexInLeg: 0,
     serviceElapsed: 0,
+    arrivedAtSimTime: 0,
+    waitingUntil: 0,
     totalTravelTime: 0,
     departedAtSimTime: null,
     completedAtSimTime: null,

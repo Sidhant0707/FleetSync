@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { shortestPath } from "../domain/shortestPath.js";
 import { percentile, runBenchmark, stat, toCsv, toMarkdown, CSV_COLUMNS } from "./benchmark.js";
 import { generateInstance } from "./instance.js";
-import { buildScenario, runBaseline, SCENARIOS } from "./scenarios.js";
+import { buildScenario, EVENT_SCENARIOS, prepareScenario, runBaseline, SCENARIOS } from "./scenarios.js";
 import { churnBetween, nearestNeighbourRoutes, runStrategy, STRATEGIES } from "./strategies.js";
 
 describe("generateInstance", () => {
@@ -91,8 +91,8 @@ describe("buildScenario", () => {
 
   it("is deterministic and has unique event IDs", () => {
     for (const scenario of SCENARIOS) {
-      const events = buildScenario(scenario, instance, baseline);
-      expect(buildScenario(scenario, instance, baseline)).toEqual(events);
+      const { events } = prepareScenario(scenario, instance, baseline);
+      expect(prepareScenario(scenario, instance, baseline).events).toEqual(events);
       expect(new Set(events.map((e) => e.id)).size).toBe(events.length);
     }
   });
@@ -294,18 +294,18 @@ describe("runStrategy", () => {
 
   it("never violates a fleet invariant, in any scenario or strategy", () => {
     for (const seed of [1, 2, 3]) {
-      const instance = generateInstance("A", seed);
-      const baseline = runBaseline(instance);
+      const plain = generateInstance("A", seed);
+      const plainBaseline = runBaseline(plain);
       for (const scenario of SCENARIOS) {
-        const events = buildScenario(scenario, instance, baseline);
+        const { instance, events, baseline, maxRouteDuration, timed } = prepareScenario(scenario, plain, plainBaseline);
         for (const strategy of STRATEGIES) {
-          const metrics = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
+          const metrics = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6, maxRouteDuration, timed });
           expect(`${scenario}/${strategy}: ${String(metrics.invariantViolations)}`).toBe(`${scenario}/${strategy}: 0`);
           expect(metrics.delivered + metrics.unreachable).toBeLessThanOrEqual(metrics.totalOrders);
         }
       }
     }
-  });
+  }, 60_000);
 
   it("without disruptions every strategy delivers everything; repair strategies equal the static plan", () => {
     const instance = generateInstance("A", 2);
@@ -600,7 +600,7 @@ describe("benchmark report", () => {
     for (const seed of [1, 2, 3]) {
       const instance = generateInstance("A", seed);
       const baseline = runBaseline(instance);
-      for (const scenario of SCENARIOS) {
+      for (const scenario of EVENT_SCENARIOS) {
         const events = buildScenario(scenario, instance, baseline);
         for (const strategy of STRATEGIES) {
           const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6 });
@@ -612,7 +612,7 @@ describe("benchmark report", () => {
             // A new order had no vehicle before, so nothing is "reassigned".
             expect(m).toMatchObject({ reassignedOrders: 0, releasedOrders: 0, unassignedOrders: m.createdOrders - placed });
             if (!reacts) expect(placed).toBe(0);
-          } else if (["fleetsync_reassign", "fleetsync_full", "fleetsync_multitrip"].includes(strategy) || (breakdown && reacts)) {
+          } else if (["fleetsync_reassign", "fleetsync_full", "fleetsync_multitrip", "fleetsync_timed"].includes(strategy) || (breakdown && reacts)) {
             // An order changes vehicle only by a release, then an insertion or a dispatch.
             expect(m.reassignedOrders).toBeLessThanOrEqual(placed);
             expect(placed).toBeLessThanOrEqual(m.releasedOrders);
@@ -626,10 +626,10 @@ describe("benchmark report", () => {
             expect(m.reassignedOrders).toBe(0);
             expect(m.unassignedOrders + m.releasedOrders + m.poolInsertions).toBe(0);
           }
-          if (strategy !== "fleetsync_full" && strategy !== "fleetsync_multitrip") {
+          if (!["fleetsync_full", "fleetsync_multitrip", "fleetsync_timed"].includes(strategy)) {
             expect(m.dispatchedVehicles + m.dispatchedOrders).toBe(0);
           }
-          if (strategy !== "fleetsync_multitrip") {
+          if (strategy !== "fleetsync_multitrip" && strategy !== "fleetsync_timed") {
             expect(m.nextTrips + m.nextTripOrders).toBe(0);
           }
           if (scenario !== "S3_breakdown_return") {
@@ -654,5 +654,146 @@ describe("benchmark report", () => {
     expect(stat([2, 4, 4, 4, 5, 5, 7, 9])).toMatchObject({ mean: 5, n: 8 });
     expect(stat([2, 4, 4, 4, 5, 5, 7, 9]).sd).toBeCloseTo(2.138, 3);
     expect(stat([3])).toEqual({ mean: 3, sd: 0, n: 1 });
+  });
+});
+
+describe("time scenarios (M12)", () => {
+  const cases = [["A", 2], ["B", 3], ["C", 1]] as const;
+  const deterministic = (m: ReturnType<typeof runStrategy>): unknown => ({ ...m, latencyMeanMs: 0, latencyMaxMs: 0, latenciesMs: [] });
+
+  it("S3_known_*: the breakdown of S3_breakdown_return, with the repair and the estimate the name says", () => {
+    for (const [tier, seed] of cases) {
+      const plain = generateInstance(tier, seed);
+      const baseline = runBaseline(plain);
+      const [down, original] = buildScenario("S3_breakdown_return", plain, baseline);
+      const after = (fraction: number): number => Math.max(1, Math.round(baseline.makespan * fraction));
+      const downAt = down?.effectiveTime ?? Number.NaN;
+      for (const [scenario, estimate, repair] of [
+        ["S3_known_short", after(0.1), after(0.1)],
+        ["S3_known_return", (original?.effectiveTime ?? 0) - downAt, (original?.effectiveTime ?? 0) - downAt],
+        ["S3_known_long", after(0.6), after(0.6)],
+        ["S3_known_wrong", after(0.25), after(0.6)],
+      ] as const) {
+        const { events, instance } = prepareScenario(scenario, plain, baseline);
+        expect(instance).toBe(plain);
+        expect(events).toMatchObject([
+          { type: "vehicle_broken_down", effectiveTime: downAt, expectedRepairDuration: estimate },
+          { type: "vehicle_available", effectiveTime: downAt + repair },
+        ]);
+        expect(events.map((e) => ("vehicleId" in e ? e.vehicleId : ""))).toEqual(
+          [down, down].map((e) => (e !== undefined && "vehicleId" in e ? e.vehicleId : "none")),
+        );
+      }
+    }
+  }, 60_000);
+
+  it("S7_windows: every second order has a window near its planned time, and one complete plan knows them", () => {
+    for (const [tier, seed] of cases) {
+      const plain = generateInstance(tier, seed);
+      const baseline = runBaseline(plain);
+      const { instance, events, timed } = prepareScenario("S7_windows", plain, baseline);
+      expect(events).toEqual([]);
+      expect(timed).toBe(true);
+      expect(instance.orders.map((o) => o.window !== undefined)).toEqual(plain.orders.map((_, k) => k % 2 === 0));
+      expect(instance.orders.map(({ window: _w, ...o }) => o)).toEqual(plain.orders);
+      for (const { id, window } of instance.orders) {
+        if (window === undefined) continue;
+        const planned = baseline.servedAt.get(id) ?? Number.NaN;
+        expect(window.latest - window.earliest).toBeLessThanOrEqual(0.2 * baseline.makespan + 1);
+        expect(Math.abs((window.earliest + window.latest) / 2 - planned)).toBeLessThanOrEqual(0.26 * baseline.makespan);
+      }
+      expect(instance.staticRoutes.flatMap((r) => r.stops.map((s) => s.orderId)).sort()).toEqual(plain.orders.map((o) => o.id));
+      expect(prepareScenario("S7_windows", plain, baseline).instance.orders).toEqual(instance.orders);
+    }
+  }, 60_000);
+
+  it("S7_windows_new_orders: the new orders have windows that open later", () => {
+    const plain = generateInstance("A", 2);
+    const prepared = prepareScenario("S7_windows_new_orders", plain, runBaseline(plain));
+    expect(prepared.events.length).toBeGreaterThan(0);
+    for (const event of prepared.events) {
+      if (event.type !== "order_created" || event.window === undefined) throw new Error(event.type);
+      const wait = (event.window.earliest - event.effectiveTime) / prepared.baseline.makespan;
+      expect(wait).toBeGreaterThan(0.08);
+      expect(wait).toBeLessThan(0.32);
+    }
+  });
+
+  it("S8_limit_*: 5% above the longest planned route; everywhere else 8 hours", () => {
+    const plain = generateInstance("A", 2);
+    const baseline = runBaseline(plain);
+    for (const scenario of SCENARIOS) {
+      expect(prepareScenario(scenario, plain, baseline).maxRouteDuration).toBe(scenario.startsWith("S8") ? 1.05 * baseline.makespan : 480);
+    }
+  });
+
+  it("in the scenarios of M11 fleetsync_timed is fleetsync_multitrip", () => {
+    for (const [tier, seed] of cases) {
+      const plain = generateInstance(tier, seed);
+      const plainBaseline = runBaseline(plain);
+      for (const scenario of EVENT_SCENARIOS) {
+        const { events, maxRouteDuration, timed } = prepareScenario(scenario, plain, plainBaseline);
+        const options = { horizon: plainBaseline.makespan * 6, maxRouteDuration, timed };
+        const timedRun = { ...runStrategy("fleetsync_timed", plain, events, options), strategy: "fleetsync_multitrip" as const };
+        expect(deterministic(timedRun), `${tier} ${scenario}`).toEqual(
+          deterministic(runStrategy("fleetsync_multitrip", plain, events, options)),
+        );
+      }
+    }
+  }, 60_000);
+
+  it("the metrics add up, windows and estimates only reach the arm that plans with them", () => {
+    for (const seed of [1, 2]) {
+      const plain = generateInstance("A", seed);
+      const plainBaseline = runBaseline(plain);
+      for (const scenario of SCENARIOS.filter((s) => !(EVENT_SCENARIOS as readonly string[]).includes(s))) {
+        const { instance, events, baseline, maxRouteDuration, timed } = prepareScenario(scenario, plain, plainBaseline);
+        for (const strategy of STRATEGIES) {
+          const m = runStrategy(strategy, instance, events, { horizon: baseline.makespan * 6, maxRouteDuration, timed });
+          const what = `${scenario} ${String(seed)} ${strategy}`;
+          expect(m.windowedDelivered, what).toBeLessThanOrEqual(m.windowedOrders);
+          expect(m.lateOrders, what).toBeLessThanOrEqual(m.windowedDelivered);
+          expect(m.lateOrders > 0, what).toBe(m.latenessTotal > 0);
+          expect(m.overtimeTrips > 0, what).toBe(m.overtimeTotal > 0);
+          expect(m.windowedOrders > 0, what).toBe(scenario.startsWith("S7"));
+          if (strategy !== "fleetsync_timed" || !scenario.startsWith("S3")) expect(m.repairWaitOrders, what).toBe(0);
+          expect(m.delivered + m.unreachable + m.unassignedOrders, what).toBe(m.totalOrders);
+          if (["fleetsync_multitrip", "fleetsync_timed"].includes(strategy)) {
+            // Every released order was placed again, or is still waiting.
+            const placed = m.poolInsertions + m.dispatchedOrders + m.returnedOrders + m.nextTripOrders;
+            expect(m.unassignedOrders, what).toBe(m.createdOrders + m.releasedOrders - placed);
+          }
+        }
+      }
+    }
+  }, 60_000);
+
+  it("only the arms without the limit miss it, in the scenarios with a tight one", () => {
+    const over = { timed: 0, multitrip: 0 };
+    for (const seed of [1, 2, 3, 4]) {
+      const plain = generateInstance("A", seed);
+      const plainBaseline = runBaseline(plain);
+      for (const scenario of ["S8_limit_retime", "S8_limit_new_orders"] as const) {
+        const { instance, events, baseline, maxRouteDuration, timed } = prepareScenario(scenario, plain, plainBaseline);
+        const options = { horizon: baseline.makespan * 6, maxRouteDuration, timed };
+        over.timed += runStrategy("fleetsync_timed", instance, events, options).overtimeTrips;
+        over.multitrip += runStrategy("fleetsync_multitrip", instance, events, options).overtimeTrips;
+      }
+    }
+    expect(over.timed).toBe(0);
+    expect(over.multitrip).toBeGreaterThan(2);
+  }, 60_000);
+
+  it("lateness is part of BenchmarkCost, at 2 per minute, and in the report", () => {
+    const rows = runBenchmark({ tiers: ["A"], scenarios: ["S7_windows_retime", "S8_limit_retime"], seeds: [1, 2, 3], strategies: STRATEGIES });
+    for (const r of rows) {
+      expect(r.benchmarkCost).toBeCloseTo(r.totalTravelTime + 30 * (r.vehiclesUsed - 1) + 5 * r.stopChurn + 2 * r.latenessTotal, 9);
+    }
+    const report = toMarkdown(rows, { tiers: ["A"], scenarios: ["S7_windows_retime", "S8_limit_retime"], seeds: [1, 2, 3], strategies: STRATEGIES }, "test");
+    expect(report).toContain("on-time rate/late minutes per run/waiting minutes per run");
+    expect(report).toContain("Time (M12)");
+    expect(CSV_COLUMNS.slice(-8)).toEqual([
+      "windowedOrders", "windowedDelivered", "lateOrders", "latenessTotal", "waitingTotal", "overtimeTrips", "overtimeTotal", "repairWaitOrders",
+    ]);
   });
 });
