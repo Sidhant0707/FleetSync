@@ -23,7 +23,7 @@ export function readPort(
 }
 
 export function startServer(port: number = readPort()) {
-  const server = createFleetSyncServer({ service: SimulationService.dashboard(), liveUpdates: true });
+  const server = createFleetSyncServer({ service: SimulationService.dashboard(), liveUpdates: true, dispatchUI: true });
 
   server.on("error", (error: NodeJS.ErrnoException) => {
     if (error.code === "EADDRINUSE") {

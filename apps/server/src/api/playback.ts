@@ -1,3 +1,5 @@
+import { compareRoutes } from "./routeComparison.js";
+import type { RepairReport } from "../domain/eventOrchestrator.js";
 import { randomUUID } from "node:crypto";
 import type { LiveFrame, LiveMetrics, Playback } from "../../../../packages/live.js";
 import type { EventsDto, ScenarioDto, SimulationStateDto } from "./dto.js";
@@ -9,7 +11,7 @@ export interface Change {
   readonly action: string;
   readonly frame: Frame;
   readonly previous: Frame;
-  readonly repair?: unknown;
+  readonly repair?: RepairReport | null;
 }
 
 const STEP_MS = 600;
@@ -94,7 +96,7 @@ export class PlaybackController {
       const playback: Playback = { run_id, revision, playing };
       return { status: 200, body: { ...state, playback } };
     }
-    const response = result.body as { state: SimulationStateDto; events: EventsDto; repair?: unknown };
+    const response = result.body as { state: SimulationStateDto; events: EventsDto; repair?: RepairReport | null };
     if (action === "reset") this.#stop();
     if (scoped && action === "start" && this.#canPlay(response.state)) this.#schedule();
     this.#commit(action, response.state, response.events, response.repair);
@@ -105,16 +107,19 @@ export class PlaybackController {
     return state.dispatch?.canPlay ?? (state.status === "running");
   }
 
-  #commit(action: string, state: SimulationStateDto, events: EventsDto, repair?: unknown, error?: string): void {
+  #commit(action: string, state: SimulationStateDto, events: EventsDto, repair?: RepairReport | null, error?: string): void {
     if (!this.#canPlay(state)) this.#stop();
     const previous = this.#frame;
+    const impact = action === "reset" ? undefined : action === "events"
+      ? compareRoutes(previous.state, state, events, repair) : previous.impact;
     this.#frame = {
+      ...(impact ? { impact } : {}),
       run_id: action === "reset" ? randomUUID() : previous.run_id,
       revision: action === "reset" ? 0 : previous.revision + 1,
       playing: this.#timer !== undefined, state, events,
       ...(error ? { error } : {}),
     };
-    this.publish({ action, previous, frame: this.#frame, repair });
+    this.publish({ action, previous, frame: this.#frame, ...(repair ? { repair } : {}) });
   }
 
   #stop(): void {

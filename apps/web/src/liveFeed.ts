@@ -9,6 +9,7 @@ interface Socket {
   connected: boolean;
   active: boolean;
   connect(): void;
+  disconnect(): void;
   on(name: "connect" | "connect_error" | "disconnect", handler: () => void): void;
   on(name: "event.logged" | "simulation.status_changed" | "vehicle.position.updated", handler: Incoming): void;
   emit(name: "join_simulation", body: { run_id: string }, reply: (data: { ok: boolean; run_id: string }) => void): void;
@@ -30,13 +31,26 @@ export class LiveFeed {
   #frame: Frame | null = null;
   #socket?: Socket;
   #generation = 0;
+  #disposed = false;
+  #retry: number | undefined;
   #timer: number | undefined;
   #connection: Connection = "Connecting";
 
   constructor(
     private id: string,
     private readonly update: (frame: Frame | null, connection: Connection) => void,
+    private readonly factory?: () => Socket,
   ) {}
+
+  dispose(): void {
+    this.#disposed = true;
+    this.#generation++;
+    window.clearTimeout(this.#timer);
+    window.clearTimeout(this.#retry);
+    this.#socket?.disconnect();
+  }
+
+  refresh(): void { this.#sync(); }
 
   get runId(): string { return this.#frame?.run_id ?? this.id; }
 
@@ -54,13 +68,15 @@ export class LiveFeed {
     try {
       // Served locally by the attached Socket.IO server. No bundler or CDN.
       const path = "/socket.io/socket.io.esm.min.js";
-      const { io } = await import(path) as { io: () => Socket };
+      const io = this.factory ?? (await import(/* webpackIgnore: true */ path) as { io: () => Socket }).io;
+      if (this.#disposed) return;
       const socket = this.#socket = io();
       socket.on("connect", () => this.#join());
       socket.on("disconnect", () => {
+        if (this.#disposed) return;
         this.#sync();
         // A graceful server shutdown disables Socket.IO's automatic reconnect.
-        if (!socket.active) window.setTimeout(() => socket.connect(), 1500);
+        if (!socket.active) this.#retry = window.setTimeout(() => socket.connect(), 1500);
       });
       socket.on("connect_error", () => {
         if (this.#connection === "Live") this.#sync();
@@ -86,6 +102,7 @@ export class LiveFeed {
   }
 
   #receive(frame: Frame, pushed = false): void {
+    if (this.#disposed) return;
     const next = mergeFrame(this.#frame, frame);
     if (next === "resync") {
       this.#sync();
@@ -104,6 +121,7 @@ export class LiveFeed {
   }
 
   #sync(): void {
+    if (this.#disposed) return;
     const generation = ++this.#generation;
     window.clearTimeout(this.#timer);
     this.#connection = "Connecting";

@@ -25,6 +25,7 @@ export interface FleetSyncServerOptions {
   readonly service?: SimulationService;
   readonly webRoot?: string;
   readonly liveUpdates?: boolean;
+  readonly dispatchUI?: boolean;
 }
 
 const DEFAULT_WEB_ROOT = resolve(
@@ -36,6 +37,7 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".map": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
   ".svg": "image/svg+xml",
 };
 
@@ -56,6 +58,7 @@ export function createFleetSyncServer(
       request,
       response,
       playback,
+      options.dispatchUI,
     ).catch((error: unknown) => {
       const message =
         error instanceof Error
@@ -82,6 +85,7 @@ async function handle(
   request: IncomingMessage,
   response: ServerResponse,
   playback?: PlaybackController,
+  dispatchUI = false,
 ): Promise<void> {
   const url = new URL(
     request.url ?? "/",
@@ -133,11 +137,18 @@ async function handle(
     return;
   }
 
-  await serveStatic(
-    webRoot,
-    url.pathname,
-    response,
-  );
+  // Only the product entry point opts into the export. Keep /index.html
+  // and its native ESM files available to the original dashboard.
+  const asset = url.pathname;
+  if (dispatchUI && (asset === "/" || asset === "/fleet.svg" || asset.startsWith("/_next/static/"))) {
+    await serveStatic(join(webRoot, "out"), asset, response);
+    return;
+  }
+  if (dispatchUI && asset !== "/index.html" && asset !== "/styles.css" && !asset.startsWith("/dist/")) {
+    sendJson(response, 404, { error: "Asset not found" });
+    return;
+  }
+  await serveStatic(webRoot, asset, response);
 }
 
 function readBody(
