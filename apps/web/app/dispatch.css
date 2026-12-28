@@ -1282,3 +1282,84 @@ tbody tr:hover {
     animation: none !important;
   }
 }
+
+.login {
+  min-height: 100dvh;
+  background: var(--soft);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+.login form,
+.newRun {
+  display: grid;
+  gap: 18px;
+}
+.login form {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  padding: clamp(22px, 5vw, 42px);
+  width: min(100%, 430px);
+}
+.login strong {
+  font-size: 1.4rem;
+}
+.login header {
+  padding: 12px 0 4px;
+}
+.login input,
+.newRun input,
+.newRun select {
+  margin-top: 6px;
+}
+.login input,
+.newRun input {
+  width: 100%;
+  border: 1px solid #c3cfe0;
+  border-radius: 8px;
+  padding: 10px;
+  font-weight: 400;
+  min-height: 44px;
+}
+.saved .activeRun {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--soft);
+  padding: 16px;
+}
+.saved .activeRun p {
+  margin-top: 10px;
+}
+.saved h2,
+.runName,
+.runItem b {
+  overflow-wrap: anywhere;
+}
+.runItem {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+.runItem > div {
+  flex: 1;
+  min-width: 0;
+}
+.runItem .btn {
+  padding: 8px 12px;
+}
+.runItem small {
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+@media (min-width: 901px) and (max-width: 1000px) {
+  .bar:has(nav button:nth-child(4)) {
+    gap: 10px;
+  }
+  .bar:has(nav button:nth-child(4)) nav {
+    gap: 12px;
+  }
+}

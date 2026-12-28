@@ -134,6 +134,7 @@ export class LiveFeed {
     try {
       const response = await fetch("/api/simulations/" + this.id + "/state", { signal: AbortSignal.timeout(4000) });
       if (generation !== this.#generation) return;
+      if (response.status === 401) { window.location.replace("/login"); return; }
       if (response.status === 409) {
         const current = await fetch("/api/simulation/state", { signal: AbortSignal.timeout(4000) });
         if (!current.ok) throw new Error("Unable to discover run");

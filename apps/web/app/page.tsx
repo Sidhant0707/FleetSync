@@ -6,9 +6,10 @@ import { connect, send, ready, clearFailure, useDispatch } from "./store";
 import { commands, clock, isRoad, model, roadsFor, type Command, type Model } from "./model";
 import { EventPanel } from "./EventPanel";
 import { Activity, Fleet, Impact, Order, Orders, Vehicle } from "./Panels";
+import { SavedRuns, Logout } from "./SavedRuns";
 import DispatchMap from "./DispatchMap";
 
-type Panel = "fleet" | "van" | "order" | "orders" | "event" | "activity" | "result" | "settings";
+type Panel = "fleet" | "van" | "order" | "orders" | "event" | "activity" | "result" | "settings" | "runs";
 
 export default function Page() {
   const data = useDispatch();
@@ -103,7 +104,11 @@ function Dashboard({ m }: { m: Model }) {
   };
   const swap = scenario.network === "greater-noida" ? "synthetic" : "greater-noida";
   function reset(change = false) {
-    if (view.canStart || window.confirm("Reset the run and clear activity in every connected tab?")) {
+    if (
+      frame.savedRun
+        ? window.confirm("Save the current run and start a fresh one in every tab?")
+        : view.canStart || window.confirm("Reset the run and clear activity in every connected tab?")
+    ) {
       void send("reset", change ? { network: swap } : {}, frame.run_id);
     }
   }
@@ -154,16 +159,19 @@ function Dashboard({ m }: { m: Model }) {
           FleetSync
         </button>
         <nav aria-label="Dispatcher">
-          {(["fleet", "orders", "activity"] as const).map((item, i) => {
+          {(frame.savedRun
+            ? (["fleet", "orders", "activity", "runs"] as const)
+            : (["fleet", "orders", "activity"] as const)
+          ).map((item, i) => {
             const current =
-              (panel === "activity" || panel === "orders"
+              (panel === "activity" || panel === "runs" || panel === "orders"
                 ? panel
                 : panel === "order"
                   ? "orders"
                   : "fleet") === item;
             return (
               <button key={item} aria-current={current ? "page" : undefined} onClick={() => go(item)}>
-                {["Dispatch", "Orders", "Activity"][i]}
+                {["Dispatch", "Orders", "Activity", "Runs"][i]}
                 {current && (
                   <motion.span className="underline" layoutId="page" transition={{ duration: 0.15 }} />
                 )}
@@ -238,9 +246,9 @@ function Dashboard({ m }: { m: Model }) {
           {issue}
         </div>
       )}
-      {(frame.error || (data.failure && panel !== "event")) && (
+      {data.failure && panel !== "event" && (
         <div className="alert" role="alert">
-          {frame.error || data.failure} <button onClick={clearFailure}>Dismiss</button>
+          {data.failure} <button onClick={clearFailure}>Dismiss</button>
         </div>
       )}
       {panel === "orders" ? (
@@ -310,10 +318,12 @@ function Dashboard({ m }: { m: Model }) {
                 done={result}
               />
             )}
+            {panel === "runs" && frame.savedRun && <SavedRuns m={m} enabled={online} />}
             {panel === "settings" && (
               <div className="panelContent">
                 <section>
                   <h1>Run controls</h1>
+                  {frame.savedRun && <h2 className="runName">{frame.savedRun.name}</h2>}
                   <p>
                     {scenario.name} · {scenario.edges.length} directed roads
                   </p>
@@ -364,6 +374,14 @@ function Dashboard({ m }: { m: Model }) {
                 <button className="btn" onClick={() => reset()} disabled={!online}>
                   Reset run
                 </button>
+                {frame.savedRun && (
+                  <div className="between">
+                    <button className="link" onClick={() => go("runs")}>
+                      Saved runs
+                    </button>
+                    <Logout />
+                  </div>
+                )}
                 <a className="link" href="/index.html">
                   Open classic dashboard
                 </a>

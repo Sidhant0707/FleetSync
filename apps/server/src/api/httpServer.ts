@@ -1,36 +1,23 @@
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
-import {
-  extname,
-  join,
-  normalize,
-  resolve,
-  sep,
-} from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { attachLiveUpdates } from "./liveUpdates.js";
-import type { PlaybackController } from "./playback.js";
+import { attachLiveUpdates, type LiveController } from "./liveUpdates.js";
+import express, { type ErrorRequestHandler } from "express";
+import type { Workspace } from "../persistence/workspace.js";
+import type { DispatcherAccess } from "../auth/dispatcher.js";
 import { SimulationService } from "./simulationService.js";
-import {
-  handleApiRequest,
-  type ApiRequest,
-} from "./router.js";
+import { handleApiRequest, type ApiRequest } from "./router.js";
 
 export interface FleetSyncServerOptions {
   readonly service?: SimulationService;
   readonly webRoot?: string;
   readonly liveUpdates?: boolean;
   readonly dispatchUI?: boolean;
+  readonly saved?: { workspace: Workspace; access: DispatcherAccess };
 }
 
-const DEFAULT_WEB_ROOT = resolve(
-  fileURLToPath(new URL("../../../web", import.meta.url)),
-);
+const DEFAULT_WEB_ROOT = resolve(fileURLToPath(new URL("../../../web", import.meta.url)));
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -41,41 +28,35 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".svg": "image/svg+xml",
 };
 
-export function createFleetSyncServer(
-  options: FleetSyncServerOptions = {},
-): Server {
-  const service =
-    options.service ?? new SimulationService();
+export function createFleetSyncServer(options: FleetSyncServerOptions = {}): Server {
+  const service = options.service ?? new SimulationService();
 
-  const webRoot = resolve(
-    options.webRoot ?? DEFAULT_WEB_ROOT,
-  );
+  const webRoot = resolve(options.webRoot ?? DEFAULT_WEB_ROOT);
 
-  const server = createServer((request, response) => {
-    void handle(
-      service,
-      webRoot,
-      request,
-      response,
-      playback,
-      options.dispatchUI,
-    ).catch((error: unknown) => {
-      const message =
-        error instanceof Error
-          ? error.message
-          : String(error);
-
-      if (response.headersSent) {
-        response.destroy();
-        return;
-      }
-
-      sendJson(response, 500, {
-        error: message,
-      });
-    });
+  const app = express();
+  app.disable("x-powered-by");
+  app.enable("case sensitive routing");
+  options.saved?.access.install(app);
+  const server = createServer(app);
+  const playback =
+    options.liveUpdates || options.saved ? attachLiveUpdates(server, service, options.saved) : undefined;
+  app.use("/api", express.json({ limit: "64kb", strict: false }));
+  app.use(async (request, response) => {
+    await handle(service, webRoot, request, response, playback, options.dispatchUI, request.body);
   });
-  const playback = options.liveUpdates ? attachLiveUpdates(server, service) : undefined;
+  const errors: ErrorRequestHandler = (err, _req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = err.status === 413 ? 413 : err.status === 400 ? 400 : 500;
+    sendJson(res, status, {
+      error:
+        status === 400
+          ? "Request body is not valid JSON"
+          : status === 413
+            ? "Request body is too large"
+            : "Unable to process request",
+    });
+  };
+  app.use(errors);
   return server;
 }
 
@@ -84,55 +65,29 @@ async function handle(
   webRoot: string,
   request: IncomingMessage,
   response: ServerResponse,
-  playback?: PlaybackController,
+  playback?: LiveController,
   dispatchUI = false,
+  parsed?: unknown,
 ): Promise<void> {
-  const url = new URL(
-    request.url ?? "/",
-    "http://localhost",
-  );
+  const url = new URL(request.url ?? "/", "http://localhost");
 
   const method = request.method ?? "GET";
 
   if (url.pathname.startsWith("/api/")) {
-    let body: unknown;
-
-    if (method === "POST") {
-      const raw = await readBody(request);
-
-      if (raw.length > 0) {
-        try {
-          body = JSON.parse(raw) as unknown;
-        } catch {
-          sendJson(response, 400, {
-            error: "Request body is not valid JSON",
-          });
-          return;
-        }
-      } else {
-        body = {};
-      }
-    }
-
+    const body = method === "POST" ? (parsed === undefined ? {} : parsed) : undefined;
     const apiRequest: ApiRequest = {
       method,
       path: url.pathname,
-      query: Object.fromEntries(
-        url.searchParams.entries(),
-      ),
+      query: Object.fromEntries(url.searchParams.entries()),
       body,
     };
 
     const run = request.headers["x-fleetsync-run"];
     const result = playback
-      ? playback.handle(apiRequest, Array.isArray(run) ? run[0] : run)
+      ? await playback.handle(apiRequest, Array.isArray(run) ? run[0] : run)
       : handleApiRequest(service, apiRequest);
 
-    sendJson(
-      response,
-      result.status,
-      result.body,
-    );
+    sendJson(response, result.status, result.body);
 
     return;
   }
@@ -140,6 +95,10 @@ async function handle(
   // Only the product entry point opts into the export. Keep /index.html
   // and its native ESM files available to the original dashboard.
   const asset = url.pathname;
+  if (dispatchUI && asset === "/login") {
+    await serveStatic(join(webRoot, "out"), "/login.html", response);
+    return;
+  }
   if (dispatchUI && (asset === "/" || asset === "/fleet.svg" || asset.startsWith("/_next/static/"))) {
     await serveStatic(join(webRoot, "out"), asset, response);
     return;
@@ -149,34 +108,6 @@ async function handle(
     return;
   }
   await serveStatic(webRoot, asset, response);
-}
-
-function readBody(
-  request: IncomingMessage,
-): Promise<string> {
-  return new Promise(
-    (resolvePromise, rejectPromise) => {
-      const chunks: Buffer[] = [];
-
-      request.on(
-        "data",
-        (chunk: Buffer) => {
-          chunks.push(chunk);
-        },
-      );
-
-      request.on("end", () => {
-        resolvePromise(
-          Buffer.concat(chunks).toString("utf8"),
-        );
-      });
-
-      request.on(
-        "error",
-        rejectPromise,
-      );
-    },
-  );
 }
 
 export type StaticAssetResolution =
