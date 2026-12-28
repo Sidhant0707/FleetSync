@@ -1,0 +1,156 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// One workspace, one dispatcher role. The revision fences concurrent writers.
+model Workspace {
+  id       Int           @id
+  revision Int           @default(0)
+  activeId String        @unique @db.Uuid
+  active   SimulationRun @relation(fields: [activeId], references: [id])
+}
+
+model SimulationRun {
+  id            String           @id @db.Uuid
+  name          String           @db.VarChar(80)
+  network       String
+  engineVersion Int
+  scenario      Json
+  status        String
+  simTime       Float
+  digest        String
+  createdAt     DateTime         @default(now())
+  savedAt       DateTime         @updatedAt
+  workspace     Workspace?
+  commands      Command[]
+  events        Event[]
+  metrics       MetricSnapshot[]
+  routes        Route[]
+  orders        Order[]
+  depot         Depot?
+  nodes         RoadNode[]
+  edges         RoadEdge[]
+
+  @@index([savedAt])
+}
+
+model Depot {
+  runId    String        @id @db.Uuid
+  run      SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  id       String
+  name     String
+  nodeId   String
+  vehicles Vehicle[]
+}
+
+model Vehicle {
+  runId    String @db.Uuid
+  depot    Depot  @relation(fields: [runId], references: [runId], onDelete: Cascade)
+  id       String
+  label    String
+  capacity Float
+
+  @@id([runId, id])
+}
+
+model RoadNode {
+  runId String        @db.Uuid
+  run   SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  id    String
+  lat   Float
+  lng   Float
+  label String?
+
+  @@id([runId, id])
+}
+
+model RoadEdge {
+  runId      String        @db.Uuid
+  run        SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  id         String
+  fromNodeId String
+  toNodeId   String
+  weight     Float
+
+  @@id([runId, id])
+}
+
+model Order {
+  runId    String        @db.Uuid
+  run      SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  id       String
+  nodeId   String
+  demand   Float
+  status   String
+  earliest Float?
+  latest   Float?
+
+  @@id([runId, id])
+}
+
+model Route {
+  runId     String        @db.Uuid
+  run       SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  vehicleId String
+  trip      Int
+  version   Int
+  routeId   String
+  legs      Json
+  stops     RouteStop[]
+
+  @@id([runId, vehicleId, trip, version])
+}
+
+model RouteStop {
+  runId      String @db.Uuid
+  vehicleId  String
+  trip       Int
+  version    Int
+  sequenceNo Int
+  orderId    String
+  nodeId     String
+  route      Route  @relation(fields: [runId, vehicleId, trip, version], references: [runId, vehicleId, trip, version], onDelete: Cascade)
+
+  @@id([runId, vehicleId, trip, version, sequenceNo])
+}
+
+// Commands are replay inputs. Events are the operator and engine timeline.
+model Command {
+  runId   String        @db.Uuid
+  run     SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  seq     Int
+  simTime Float
+  action  String
+  payload Json
+
+  @@id([runId, seq])
+}
+
+model Event {
+  runId   String        @db.Uuid
+  run     SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  seq     Int
+  simTime Float
+  type    String
+  payload Json
+
+  @@id([runId, seq])
+}
+
+model MetricSnapshot {
+  runId        String        @db.Uuid
+  run          SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  commandCount Int
+  simTime      Float
+  metrics      Json
+  state        Json
+
+  @@id([runId, commandCount])
+}

@@ -18,6 +18,10 @@ export function connect() {
   const discover = async () => {
     try {
       const res = await fetch("/api/simulation/state", { signal: AbortSignal.timeout(5000) });
+      if (res.status === 401) {
+        location.replace("/login");
+        return;
+      }
       if (!res.ok) throw new Error();
       const { playback } = await res.json();
       if (stopped) return;
@@ -32,6 +36,9 @@ export function connect() {
             connection,
             scenario: frame.scenario ?? get().scenario,
             ...(reset ? { failure: "", busy: false } : {}),
+            ...(frame.error && (reset || frame.revision !== get().frame?.revision)
+              ? { failure: frame.error }
+              : {}),
           });
         },
         () => io({ transports: ["websocket", "polling"], tryAllTransports: true }),
@@ -63,12 +70,26 @@ export async function send(action: string, payload: unknown = {}, run = get().fr
     action === "pause" || action === "resume" ? "/api/simulations/" + run + "/" : "/api/simulation/";
   set({ busy: true, failure: "" });
   try {
-    const response = await fetch(path + action, {
+    const endpoint =
+      action === "create"
+        ? "/api/simulations"
+        : action === "open"
+          ? "/api/simulations/" + (payload as { id: string }).id + "/open"
+          : path + action;
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: { "content-type": "application/json", "X-FleetSync-Run": run },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify(
+        action === "events" && get().frame?.savedRun
+          ? { id: crypto.randomUUID(), ...(payload as object) }
+          : payload,
+      ),
+      signal: AbortSignal.timeout(22000),
     });
+    if (response.status === 401) {
+      location.replace("/login");
+      return false;
+    }
     const result = await response.json();
     if (feed !== client || get().frame?.run_id !== run) return false;
     if (!response.ok) {

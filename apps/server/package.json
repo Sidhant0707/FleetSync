@@ -11,12 +11,27 @@
     "build": "tsc -p tsconfig.json",
     "test": "node vitest-run.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "bench": "tsx src/evaluation/runBenchmarks.ts"
+    "bench": "tsx src/evaluation/runBenchmarks.ts",
+    "db:generate": "prisma generate",
+    "db:deploy": "prisma migrate deploy",
+    "pretypecheck": "prisma generate",
+    "prebuild": "prisma generate",
+    "predev": "prisma generate",
+    "setup:dispatcher": "node setup-dispatcher.mjs"
   },
   "dependencies": {
+    "@auth/core": "0.41.3",
+    "@auth/express": "0.12.3",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "express": "5.3.0",
+    "pg": "8.23.1",
     "socket.io": "^4.8.4"
   },
   "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/pg": "8.23.1",
+    "prisma": "7.10.1",
     "socket.io-client": "^4.8.4"
   }
 }

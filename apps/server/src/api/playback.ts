@@ -14,7 +14,7 @@ export interface Change {
   readonly repair?: RepairReport | null;
 }
 
-const STEP_MS = 600;
+export const STEP_MS = 600;
 const prefix = "/api/simulation/";
 function fail(status: number, error: string): ApiResponse {
   return { status, body: { error } };
@@ -38,6 +38,7 @@ export function metrics(state: SimulationStateDto): LiveMetrics {
  * Losing a viewer never changes simulation time or pauses another viewer.
  */
 export class PlaybackController {
+  #playing = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #frame: Frame;
   #disposed = false;
@@ -45,8 +46,9 @@ export class PlaybackController {
   constructor(
     private readonly service: SimulationService,
     private readonly publish: (change: Change) => void,
+    private readonly external?: {runId?: string; revision?: number},
   ) {
-    this.#frame = { run_id: randomUUID(), revision: 0, playing: false,
+    this.#frame = { run_id: external?.runId ?? randomUUID(), revision: external?.revision ?? 0, playing: false,
       state: service.getState(), events: service.getEvents() };
   }
 
@@ -116,33 +118,40 @@ export class PlaybackController {
       ...(impact ? { impact } : {}),
       run_id: action === "reset" ? randomUUID() : previous.run_id,
       revision: action === "reset" ? 0 : previous.revision + 1,
-      playing: this.#timer !== undefined, state, events,
+      playing: this.#playing, state, events,
       ...(error ? { error } : {}),
     };
     this.publish({ action, previous, frame: this.#frame, ...(repair ? { repair } : {}) });
   }
 
   #stop(): void {
+    this.#playing = false;
     clearTimeout(this.#timer);
     this.#timer = undefined;
   }
 
   #schedule(): void {
     if (this.#timer || this.#disposed) return;
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
-      if (this.#disposed) return;
-      let result: ReturnType<SimulationService["advance"]>;
-      try {
-        result = this.service.advance(1);
-      } catch (error) {
-        this.#commit("pause", this.service.getState(), this.service.getEvents(this.#frame.state.eventCount),
-          undefined, error instanceof Error ? error.message : "Playback failed");
-        return;
-      }
-      if (this.#canPlay(result.state)) this.#schedule();
-      this.#commit("advance", result.state, result.events);
-    }, STEP_MS);
+    this.#playing = true;
+    if (this.external) return;
+    this.#timer = setTimeout(() => this.tick(), STEP_MS);
     this.#timer.unref();
+  }
+
+  /** A durable controller schedules ticks in its write queue instead. */
+  tick(): void {
+    if (!this.#playing || this.#disposed) return;
+    this.#timer = undefined;
+    this.#playing = false;
+    let result: ReturnType<SimulationService["advance"]>;
+    try {
+      result = this.service.advance(1);
+    } catch (error) {
+      this.#commit("pause", this.service.getState(), this.service.getEvents(this.#frame.state.eventCount),
+        undefined, error instanceof Error ? error.message : "Playback failed");
+      return;
+    }
+    if (this.#canPlay(result.state)) this.#schedule();
+    this.#commit("advance", result.state, result.events);
   }
 }

@@ -91,6 +91,7 @@ function enqueue(action: () => Promise<void>): Promise<void> {
 
 async function apiGet<T>(path: string): Promise<T> {
   const response = await fetch(path, { signal: AbortSignal.timeout(8000) });
+  if (response.status === 401) window.location.replace("/login");
   const body = (await response.json()) as unknown;
 
   if (!response.ok) {
@@ -107,6 +108,7 @@ async function apiPost(path: string, payload: unknown): Promise<void> {
     headers: { "content-type": "application/json", ...(feed ? { "x-fleetsync-run": feed.runId } : {}) },
     body: JSON.stringify(payload),
   });
+  if (response.status === 401) window.location.replace("/login");
   const body = (await response.json()) as unknown;
 
   if (!response.ok) {

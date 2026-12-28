@@ -1,5 +1,16 @@
+export interface SavedRun {
+  readonly id: string;
+  readonly name: string;
+  readonly network: string;
+  readonly status: string;
+  readonly simTime: number;
+  readonly savedAt: string;
+}
+
 /** Revisions order publications within one server-owned run, independently of event cursors. */
 export interface Playback {
+  /** Stable archive ID, distinct from the current activation's run_id. */
+  readonly savedRun?: { readonly id: string; readonly name: string };
   readonly run_id: string;
   readonly revision: number;
   readonly playing: boolean;

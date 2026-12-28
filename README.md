@@ -2,9 +2,81 @@
 
 Real-Time Dynamic Vehicle Routing and Dispatch Simulation
 
-## Dispatch dashboard (M16)
+## Dispatcher workspace (M17)
 
-From the repository root with Node 24 and npm, run:
+Use Node 24 and npm from the repository root. The server listens on loopback.
+Both dashboards share one clock. Vehicle movement and deliveries are simulated.
+
+### Saved runs and sign-in
+
+Use a dedicated, empty PostgreSQL database. PostgreSQL 17 was tested. The
+connection URL must include the database name and URL-encoded credentials.
+If PostgreSQL is already running, set `$env:DATABASE_URL` in PowerShell to its
+connection URL. For a fresh local database with Docker Desktop you can instead run
+
+```powershell
+$dbPass = node -p "require('node:crypto').randomBytes(24).toString('hex')"
+docker run --name fleetsync-pg17 -e POSTGRES_USER=fleetsync -e "POSTGRES_PASSWORD=$dbPass" -e POSTGRES_DB=fleetsync -p 127.0.0.1:5433:5432 -v fleetsync_pg17:/var/lib/postgresql/data -d postgres:17
+$env:DATABASE_URL = "postgresql://fleetsync:${dbPass}@127.0.0.1:5433/fleetsync"
+docker exec fleetsync-pg17 pg_isready -U fleetsync -d fleetsync
+```
+
+Wait until PostgreSQL accepts connections. Run setup once. Store the printed
+password immediately. The default email is `dispatcher@fleetsync.local`.
+Set `$env:DISPATCHER_EMAIL` before setup to use another address. The setup
+script writes the connection URL, salted password hash and a random session
+secret to the ignored `apps/server/.env` and refuses to overwrite it. Keep
+that file private. Environment variables take precedence over the file.
+
+```powershell
+npm ci
+npm run setup:dispatcher --workspace=apps/server
+Remove-Item Env:DATABASE_URL
+npm run db:deploy --workspace=apps/server
+npm run typecheck
+npm run build
+npm run start --workspace=apps/server
+```
+
+On later starts, start PostgreSQL first (for Docker, `docker start fleetsync-pg17`)
+and run the last command. Rebuild after source changes. Open
+[localhost:4000](http://localhost:4000) using that exact host. Sign in and
+choose **Runs → New run**. Choose a network and name. Switch to another run,
+then find the first by name and choose **Open**. All tabs switch together.
+Reset and network changes also archive the current run. Reopened runs stay
+paused until resumed. Finished runs remain available for review.
+
+Express serves the Next.js static export, the classic dashboard, Auth.js
+credentials endpoints, REST and Socket.IO. One dispatcher account owns all
+runs. Signing out revokes the current session and disconnects its sockets.
+Sessions expire after eight hours and are invalidated by a server restart.
+Use one server process per database. On configuration, migration or recovery
+errors, the protected workspace fails to start. Do not expose this local setup
+as a public service.
+
+The runtime saves manual changes, route revisions, automatic stops, switches
+and quiet playback every five simulated minutes. A sudden crash can lose up
+to four quiet automatic steps. A graceful stop flushes pending steps. On
+restart, FleetSync verifies the stored command history by replaying it against
+the same scenario and checking the resulting state, timeline and latest
+comparison. Incompatible runs fail verification. A failed update pauses
+playback at the previous state. A failed switch keeps the current run active.
+
+Run the tests **after building**. To include the database test, set
+`$env:FLEETSYNC_TEST_DATABASE_URL` to a dedicated test connection URL with
+schema creation privileges. The test creates and drops its own random schema.
+It is skipped when the variable is absent.
+
+```powershell
+npm test --workspace=apps/server -- --maxWorkers=1 --testTimeout=120000
+npm test --workspace=apps/web
+```
+
+### In-memory demo
+
+With no server `.env` and no dispatcher or database settings, the following
+commands start the original local demo without authentication or persistence.
+Restarting clears this demo. Only the protected workspace exposes saved runs.
 
 ```powershell
 npm ci
@@ -12,11 +84,7 @@ npm run build
 npm run start --workspace=apps/server
 ```
 
-Open http://localhost:4000 in two tabs. Both control the same in-memory run.
-The product server serves a Next.js static export from `apps/web/out` and owns the
-API, socket connection and clock. Rebuild after web changes. Build before testing.
-The default network is synthetic. Each server process holds one shared simulation.
-A restart clears the run. Locations and deliveries are simulated.
+Open http://localhost:4000 in two tabs. The default network is synthetic.
 
 ### Reproduce a local repair
 
@@ -65,7 +133,7 @@ run. The following examples use the classic button labels.
 3. Click **Play**. Try a breakdown, return to service, travel time change,
    new order, cancellation or road reopening. A second tab shares the same run.
 4. **Reset** retains the selected network. **Switch to synthetic demo** starts
-   a fresh session for all tabs. A server restart restores the synthetic demo.
+   a fresh session for all tabs. The unconfigured demo resets to synthetic on restart.
 
 The import covers a small area around Pari Chowk and Knowledge Park II.
 Road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
@@ -127,7 +195,19 @@ demo. The following paths are relative to `/api/simulation`.
 
 Read `playback.run_id`, `revision` and `playing` from `GET /api/simulation/state`.
 Send the run ID as `X-FleetSync-Run` on writes to the original paths.
-Without that header they target whichever run is current. A stale ID returns 409.
+In the in-memory demo, a missing header targets the current run. A stale ID returns 409.
+
+In protected mode, include the dispatcher session cookie, the configured Origin
+and a JSON body on writes. Use the active `run_id` header on unscoped writes,
+including creation and opening. A missing or stale activation returns 409.
+Each activation gets a fresh ID, even after reopening the same saved run.
+Use a stable event `id` to identify a retry. A duplicate event returns 409.
+
+- `GET /api/simulations` lists saved runs and the active saved ID.
+- `POST /api/simulations` accepts `{"name":"Morning","network":"greater-noida"}`.
+  The other network is `synthetic`. This creates a run ready to start.
+- `POST /api/simulations/:savedId/open` with `{}` opens a saved run by its
+  permanent ID. Both switching endpoints return the new live frame.
 
 Under `/api/simulations/:id`, `POST /start` starts **and plays**. Use
 `POST /pause`, `POST /resume` and `POST /events` for controls. `GET /state`
