@@ -2,7 +2,7 @@
 
 Real-Time Dynamic Vehicle Routing and Dispatch Simulation
 
-## Live dispatch demo (M15)
+## Dispatch dashboard (M16)
 
 From the repository root with Node 24 and npm, run:
 
@@ -13,12 +13,45 @@ npm run start --workspace=apps/server
 ```
 
 Open http://localhost:4000 in two tabs. Both control the same in-memory run.
-Click **Start** and **Play** in one, then **Pause** in the other. The server
-advances one simulated minute every 600 ms, even with every tab closed.
-Reloading reads the current run. Reset or a server restart clears it for everyone.
-The header shows **Live** when subscribed, **Polling** during HTTP fallback,
-or **Offline** if the server is unavailable. Offline controls wait for a refresh.
-Build again after changing the web sources. Run `npm test` after building.
+The product server serves a Next.js static export from `apps/web/out` and owns the
+API, socket connection and clock. Rebuild after web changes. Build before testing.
+The default network is synthetic. Each server process holds one shared simulation.
+A restart clears the run. Locations and deliveries are simulated.
+
+### Reproduce a local repair
+
+1. Open **•••** (Run controls) and choose **Switch to Greater Noida**. Click
+   **Start**. The simulation starts paused at zero.
+2. In **•••**, set **Minutes** to 6 and click **Advance**. Select **Dispatch**
+   and **Van 2**. Its next stop is near Kailash Hospital.
+3. Choose **+ Add event → Close road**. Search for `N046-H`, select the result
+   and check the direction. Click **Close direction**. Van 2 keeps its stops
+   and takes a detour. Leg time goes from 2m 03s to 3m 09s. H → N046 stays open.
+4. In the second tab, open **Activity** and review the latest decision.
+   Reload and check the comparison again. The optional `impact` field on a live
+   frame records the latest operator event sequence and route revisions. When
+   one leg changes with the same stops it includes both paths and durations.
+   The next operator event replaces that comparison. Reset clears it.
+5. Use **Resume** and **Pause** across the tabs. One simulated minute takes
+   600 ms. Playback can continue with every tab closed. **Finish run** becomes
+   available when the engine can close the run. Reset keeps the network.
+   Changing networks starts a new run for everyone.
+
+Click or tap a road while running to preview an event. Select the direction and
+exact segment before submitting. The event menu also supports reopening roads,
+changing travel times, breakdowns, returns to service, new orders and cancellations.
+Open **Orders** to filter by status, search, or locate an order. On small screens
+use **Expand panel** to read details and **Show map** to return.
+
+MapLibre draws local data. Without WebGL the dashboard draws the routable network
+in 2D with the same road selection, pan, zoom and fit controls. No tile server or
+API key is needed. The connection state is in **•••**. HTTP polling takes over
+when a socket is unavailable. When disconnected, controls wait for resync.
+
+### Classic dashboard (M15)
+
+Visit http://localhost:4000/index.html to use the original controls on the same
+run. The following examples use the classic button labels.
 
 ### Try Greater Noida
 

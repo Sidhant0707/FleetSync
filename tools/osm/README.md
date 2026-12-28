@@ -70,3 +70,16 @@ any new snapshot. Never commit the raw response.
    describe nearby landmarks. The model omits real traffic, turn penalties,
    turn restrictions, lane-level rules and address access. It is unsuitable
    for navigation. A link can become unreachable after a simulated closure.
+
+## Dispatcher basemap
+
+`apps/web/app/context.json` contains display geometry for buildings, parks,
+campuses, waterways and additional streets. It uses the same OpenStreetMap
+source and ODbL terms above. The server graph alone determines which streets
+can be selected or routed. The 2D fallback omits the decorative layer.
+
+To regenerate the display layer, run `python tools/osm/context.py area.osm`
+from the repository root with the full local API response described above.
+Its SHA-256 was `09e67ba5b3f8a782549cf0dac6f67d17a2696ed9dd9d8437fc401bd6ff5bc142`.
+The full source response is not checked in. The roads-only XML excludes buildings
+and parks. Keep the existing JSON for a reproducible build.

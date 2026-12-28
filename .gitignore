@@ -9,3 +9,8 @@ coverage/
 apps/server/bench-results/
 
 __pycache__/
+
+apps/web/.next/
+apps/web/next-env.d.ts
+apps/web/out/
+*.tsbuildinfo
