@@ -1,0 +1,2 @@
+osmnx==2.2.0
+networkx==3.7

@@ -332,6 +332,19 @@ function updateFields(rebuild: boolean): void {
   const target = fields.querySelector("select");
   form.querySelector("button")!.disabled = !running || !target?.value;
   if (target) target.onchange = () => updateFields(false);
+  if (state.scenario.network === "greater-noida") {
+    const selected = running && target?.name === "edgeId" ? target.value : "";
+    const arrow = document.querySelector("#street-arrow");
+    document.querySelector("[data-street].preview")?.classList.remove("preview");
+    const road = selected && document.querySelector<SVGElement>(`[data-street="${CSS.escape(selected)}"]`);
+    arrow?.setAttribute("visibility", road ? "visible" : "hidden");
+    if (road) {
+      road.classList.add("preview");
+      arrow?.setAttribute("transform", road.dataset.turn!);
+    }
+    const detail = form.querySelector("#street-detail");
+    if (detail) detail.textContent = selected && target ? target.selectedOptions[0]?.text ?? "" : "";
+  }
 }
 
 function renderHeader(view: DashboardView): string {
@@ -367,6 +380,8 @@ function renderControls(view: DashboardView): string {
       <button id="btn-pause" ${state.playing ? "" : "disabled"}>Pause</button>
       ${state.simulation?.dispatch ? `<button id="btn-close" ${view.canClose ? "" : "disabled"}>Finish run</button>` : ""}
       <button id="btn-reset">Reset</button>
+      ${state.scenario?.network ? `<button id="btn-network">Switch to ${state.scenario.network === "synthetic"
+        ? "Greater Noida" : "synthetic demo"}</button>` : ""}
     </section>`;
 }
 
@@ -384,7 +399,7 @@ function renderVehicles(view: DashboardView): string {
           <div><dt>Trip</dt><dd>${vehicle.trip || "—"}</dd></div>
           <div><dt>Location</dt><dd>${escapeHtml(vehicle.locationLabel)}</dd></div>
           <div><dt>Edge progress</dt><dd>${String(vehicle.edgeProgressPercent)}%</dd></div>
-          <div><dt>Travel time</dt><dd>${String(vehicle.totalTravelTime)} / ${String(vehicle.routeTravelTime)}</dd></div>
+          <div><dt>Travel time</dt><dd>${Number(vehicle.totalTravelTime.toFixed(2))} / ${Number(vehicle.routeTravelTime.toFixed(2))}</dd></div>
           <div><dt>Served</dt><dd>${vehicle.servedOrderIds.length === 0 ? "—" : escapeHtml(vehicle.servedOrderIds.join(", "))}</dd></div>
         </dl>
         <div class="progress"><div class="progress-fill" style="width:${Math.min(100, vehicle.routeProgressPercent)}%"></div></div>
@@ -445,7 +460,7 @@ function renderEvents(view: DashboardView): string {
       (event) => `
       <tr>
         <td>${String(event.seq)}</td>
-        <td>${String(event.simTime)}</td>
+        <td>${Number(event.simTime.toFixed(2))}</td>
         <td><span class="source ${event.source ?? "system"}">${event.source ?? "system"}</span>
           <div>${escapeHtml(event.type.replaceAll("_", " "))}</div></td>
         <td>${escapeHtml(event.detail)}</td>
@@ -478,6 +493,13 @@ function bindControls(): void {
   bind("#btn-reset", () => {
     if (!feed) stopPlayback();
     void enqueue(resetSimulation);
+  });
+
+  bind("#btn-network", () => {
+    const network = state.scenario?.network === "synthetic" ? "greater-noida" : "synthetic";
+    if (state.simulation?.status !== "not_started" &&
+        !window.confirm("Switching networks resets the run and event log for every tab. Continue?")) return;
+    void enqueue(() => apiPost("/api/simulation/reset", { network }));
   });
 
   bind("#btn-close", () => {

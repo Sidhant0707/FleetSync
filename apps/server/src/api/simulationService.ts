@@ -23,6 +23,8 @@ import {
 } from "./dto.js";
 
 import { ApiError } from "./apiError.js";
+import type { DemoNetwork } from "../../../../packages/network.js";
+import { createGreaterNoidaScenario } from "../demo/greaterNoida.js";
 import { createDispatchScenario } from "../demo/dispatchScenario.js";
 import { OperationalEventOrchestrator, PRODUCT_POLICIES } from "../domain/eventOrchestrator.js";
 import { readCommand } from "./dispatchCommand.js";
@@ -33,6 +35,7 @@ export { ApiError };
 
 export class SimulationService {
   #scenario: DemoScenario;
+  #network: DemoNetwork | undefined;
   #engine: SimulationEngine;
   #orchestrator: OperationalEventOrchestrator | undefined;
   #initialScenario: ScenarioDto;
@@ -40,6 +43,10 @@ export class SimulationService {
   #engineCursor = 0;
   #commandNumber = 0;
   #customIds = new Set<string>();
+
+  static dashboard(): SimulationService {
+    return new SimulationService(createDispatchScenario, { dispatch: true, networks: true });
+  }
 
   static live(createScenario = createDispatchScenario): SimulationService {
     return new SimulationService(createScenario, { dispatch: true });
@@ -49,10 +56,10 @@ export class SimulationService {
     private readonly createScenario:
       () => DemoScenario =
       createDemoScenario,
-    private readonly options: { readonly dispatch?: boolean } = {},
+    private readonly options: { readonly dispatch?: boolean; readonly networks?: boolean } = {},
   ) {
-    this.#scenario =
-      createScenario();
+    this.#network = options.networks ? "synthetic" : undefined;
+    this.#scenario = createScenario();
 
     this.#engine = createEngine(this.#scenario, this.options.dispatch);
     this.#initialScenario = this.#describeScenario();
@@ -78,6 +85,7 @@ export class SimulationService {
 
     return {
       name: scenario.name,
+      ...(this.#network ? { network: this.#network } : {}),
 
       depot: {
         id: scenario.depot.id,
@@ -242,12 +250,18 @@ export class SimulationService {
     };
   }
 
-  reset(): {
+  reset(network: unknown = this.#network): {
     state: SimulationStateDto;
     events: EventsDto;
   } {
-    this.#scenario =
-      this.createScenario();
+    // Validate and build before replacing anything in the shared session.
+    if (network !== undefined && (!this.#network ||
+        (network !== "greater-noida" && network !== "synthetic"))) {
+      throw new ApiError(400, "Unknown or unavailable demo network");
+    }
+    const next = network === "greater-noida" ? createGreaterNoidaScenario() : this.createScenario();
+    this.#network = network;
+    this.#scenario = next;
 
     this.#engine = createEngine(this.#scenario, this.options.dispatch);
     this.#initialScenario = this.#describeScenario();

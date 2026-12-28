@@ -1,3 +1,4 @@
+import type { DemoNetwork, Street } from "../../../../packages/network.js";
 import type { OperationalEventType } from "../domain/operationalEvents.js";
 import type { DispatchState, DispatchOrder, DispatchEvent } from "../../../../packages/dispatch.js";
 import type { SimulationEvent } from "../domain/simulationEvents.js";
@@ -14,12 +15,14 @@ import type {
 } from "../domain/routeExpansion.js";
 
 export interface NodeDto {
+  readonly label?: string;
   readonly id: string;
   readonly lat: number;
   readonly lng: number;
 }
 
 export interface EdgeDto {
+  readonly street?: Street;
   readonly id: string;
   readonly fromNodeId: string;
   readonly toNodeId: string;
@@ -49,6 +52,7 @@ export interface RouteDto {
 }
 
 export interface ScenarioDto {
+  readonly network?: DemoNetwork;
   readonly name: string;
   readonly depot: {
     readonly id: string;
