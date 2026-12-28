@@ -1,3 +1,4 @@
+import { along, polyline, streetProjection, type Project } from "./streets.js";
 import type {
   EdgeDto,
   EventDto,
@@ -116,7 +117,10 @@ export function buildDashboardView(
   state: SimulationStateDto,
   events: readonly EventDto[],
 ): DashboardView {
-  const layout = computeLayout(scenario.nodes, state.depotNodeId);
+  const project = scenario.network === "greater-noida" ? streetProjection(scenario.nodes) : undefined;
+  const layout = project ? scenario.nodes.map((node) => ({
+    id: node.id, isDepot: node.id === state.depotNodeId, ...project(node.lng, node.lat),
+  })) : computeLayout(scenario.nodes, state.depotNodeId);
 
   const live = state.dispatch;
   const cancelled = new Set(state.orders.filter((o) => o.status === "cancelled").map((o) => o.orderId));
@@ -163,11 +167,11 @@ export function buildDashboardView(
       assignedTo: order.assignedRouteId ?? (order.status === "cancelled" ? "—" : "unassigned"),
       demand: order.demand,
       windowLabel: order.window ? order.window.earliest + "–" + order.window.latest : "—",
-      timing: order.late === undefined ? "—" : order.late > 0 ? order.late + " min late"
-        : order.waited ? "Waited " + order.waited + " min" : "On time",
+      timing: order.late === undefined ? "—" : order.late > 0 ? round(order.late) + " min late"
+        : order.waited ? "Waited " + round(order.waited) + " min" : "On time",
       delivered: order.delivered,
       statusLabel: order.delivered
-        ? `Delivered at t=${String(order.deliveredAtSimTime ?? 0)} by ${String(order.deliveredByVehicleId ?? "?")}`
+        ? `Delivered at t=${String(round(order.deliveredAtSimTime ?? 0))} by ${String(order.deliveredByVehicleId ?? "?")}`
         : order.inService ? "In service"
         : order.status === "cancelled" ? "Cancelled"
         : order.status === "unreachable" ? "Unreachable"
@@ -179,7 +183,7 @@ export function buildDashboardView(
     layout,
     markers: state.vehicles
       .map((vehicle) =>
-        computeVehicleMarker(vehicle, layout, scenario.edges),
+        computeVehicleMarker(vehicle, layout, scenario.edges, project),
       )
       .filter((marker): marker is VehicleMarker => marker !== null),
   };
@@ -349,6 +353,7 @@ export function computeVehicleMarker(
   vehicle: VehicleDto,
   layout: readonly NodeLayout[],
   edges: readonly EdgeDto[],
+  project?: Project,
 ): VehicleMarker | null {
   const positions = new Map(layout.map((node) => [node.id, node]));
 
@@ -381,6 +386,10 @@ export function computeVehicleMarker(
 
   if (from === undefined || to === undefined) {
     return null;
+  }
+
+  if (project && edge.street) {
+    return { vehicleId: vehicle.vehicleId, ...along(polyline(from, to, edge, project), vehicle.edgeProgress) };
   }
 
   return {

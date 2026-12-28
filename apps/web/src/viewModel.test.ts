@@ -1,3 +1,4 @@
+import { along, streetProjection } from "./streets.js";
 import { commandFields, commandPayload } from "./dispatchControls.js";
 import { renderNetwork } from "./network.js";
 import { describe, expect, it } from "vitest";
@@ -565,6 +566,45 @@ describe("live dispatch dashboard", () => {
       nextWakeUp: null, canPlay: true, canClose: false,
     };
   }
+
+  it("travels along the street geometry, even across zero-length segments", () => {
+    const points = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 3, y: 0 }, { x: 3, y: 5 }];
+    expect(along(points, 0)).toEqual(points[0]);
+    expect(along(points, 0.5)).toEqual({ x: 3, y: 1 });
+    expect(along(points, 1)).toEqual(points.at(-1));
+    const van = vehicle({ currentNodeId: null, currentEdgeId: "D-A", edgeProgress: 0.5 });
+    const street = { name: "Bend", shape: [[3, 0]], metres: 80, wayId: "7", oneWay: true };
+    const layout = [{ id: "D", isDepot: true, x: 0, y: 0 }, { id: "A", isDepot: false, x: 3, y: 5 }];
+    const edge = { ...scenario().edges[0]!, street };
+    expect(computeVehicleMarker(van, layout, [edge], (x, y) => ({ x, y }))).toMatchObject({ x: 3, y: 1 });
+  });
+
+  it("keeps north up and scales longitude at the central latitude", () => {
+    const project = streetProjection([{ id: "D", lat: 59, lng: 1 }, { id: "A", lat: 61, lng: 5 }]);
+    const sw = project(1, 59), ne = project(5, 61);
+    expect(ne.y).toBeLessThan(sw.y);
+    expect(ne.x - sw.x).toBeCloseTo(sw.y - ne.y);
+  });
+
+  it("credits the extract, labels stops only and escapes imported road names", () => {
+    const base = scenario();
+    const street = { name: "<Road>", shape: [[0.2, 0.5]], metres: 20, wayId: "3", oneWay: true };
+    const demo: ScenarioDto = {
+      ...base, network: "greater-noida", nodes: [...base.nodes, { id: "N011", lat: 0.1, lng: 0.1 }],
+      edges: base.edges.map((edge) => ({ ...edge, street })),
+    };
+    const model = state({ dispatch: live() });
+    const markup = renderNetwork(buildDashboardView(demo, model, []), demo, model);
+    expect(markup).toContain("© OpenStreetMap contributors");
+    expect(markup).toContain('data-street="D-A"');
+    expect(markup).not.toContain("N011");
+    expect(markup).not.toContain("<Road>");
+    expect(markup).not.toContain("NaN");
+    const fields = commandFields("road_closed", demo, model);
+    expect(fields).toContain("&lt;Road&gt; · 20 m · one-way");
+    expect(commandFields("order_created", demo, model)).toContain("N011");
+    expect(renderNetwork(buildDashboardView(base, model, []), base, model)).not.toContain("OpenStreetMap");
+  });
 
   it("uses live stop order, version, trip and remaining roads after a repair", () => {
     const view = buildDashboardView(scenario(), state({

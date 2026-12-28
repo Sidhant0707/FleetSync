@@ -1,4 +1,5 @@
 import type { ScenarioDto, SimulationStateDto } from "./apiTypes.js";
+import { streetName } from "./streets.js";
 import { escapeHtml } from "./format.js";
 
 const commands = [
@@ -29,7 +30,7 @@ export function commandFields(type: string, scenario: ScenarioDto, state: Simula
     while (state.orders.some((o) => o.orderId === "o" + n)) n++;
     return `<div class="pair"><label>Order ID<input name="orderId" required value="o${n}"></label>
       ${select("nodeId", "Node", scenario.nodes.filter((node) => node.id !== state.depotNodeId)
-        .map((node) => option(node.id, node.id)).join(""), "No stops")}</div>
+        .map((node) => option(node.id, node.label ? node.id + " · " + node.label : node.id)).join(""), "No stops")}</div>
       <label>Demand<input name="demand" type="number" min="0" step="any" required value="1"></label>
       <div class="pair"><label>Earliest (min)<input name="earliest" type="number" min="0" step="any" placeholder="Optional"></label>
       <label>Latest (min)<input name="latest" type="number" min="0" step="any" placeholder="Optional"></label></div>`;
@@ -55,12 +56,15 @@ export function commandFields(type: string, scenario: ScenarioDto, state: Simula
     if (!v || v.phase === "broken_down") return [];
     return route.legs.flatMap((leg) => leg.edgeIds).slice(v.completedEdgeIds.length + Number(!!v.currentEdgeId));
   }));
+  const map = new Map(scenario.edges.map((e) => [e.id, e]));
   const reopen = type === "road_reopened";
   const roads = live.roads.filter((r) => (r.status === "closed") === reopen)
     .sort((a, b) => Number(upcoming.has(b.id)) - Number(upcoming.has(a.id)));
   return select("edgeId", "Directed road", roads.map((r) => option(r.id,
-    r.id.replace("-", " → ") + (r.currentWeight === null ? " · closed" : " · " + r.currentWeight + " min") +
+    (map.get(r.id)?.street ? streetName(map.get(r.id)!) : r.id.replace("-", " → ")) +
+    (r.currentWeight === null ? " · closed" : " · " + Number(r.currentWeight.toFixed(2)) + " min") +
     (upcoming.has(r.id) ? " · on route" : ""))).join(""), reopen ? "No closed roads" : "No open roads") +
+    (scenario.network === "greater-noida" ? '<small id="street-detail" class="muted"></small>' : "") +
     (type === "travel_time_changed" ? `<label>Base time multiplier<input name="multiplier" type="number" min="0" step="any" value="2" required></label>` : "");
 }
 

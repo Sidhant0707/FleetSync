@@ -160,7 +160,10 @@ function route(
 
       return {
         status: 200,
-        body: service.reset(),
+        body: service.reset(
+          request.body && typeof request.body === "object" && "network" in request.body
+            ? request.body.network : undefined,
+        ),
       };
 
     default:

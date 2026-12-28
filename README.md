@@ -2,7 +2,7 @@
 
 Real-Time Dynamic Vehicle Routing and Dispatch Simulation
 
-## Live dispatch demo (M14)
+## Live dispatch demo (M15)
 
 From the repository root with Node 24 and npm, run:
 
@@ -20,7 +20,26 @@ The header shows **Live** when subscribed, **Polling** during HTTP fallback,
 or **Offline** if the server is unavailable. Offline controls wait for a refresh.
 Build again after changing the web sources. Run `npm test` after building.
 
-### Try a disruption
+### Try Greater Noida
+
+1. Click **Switch to Greater Noida**, then **Start**. The clock is paused at
+   minute zero. The roads come from OpenStreetMap. The depot, orders, speeds
+   and windows are simulated.
+2. Choose **Close road**, select **N183 → N066** and click **Apply event**.
+   The white arrow previews the direction. Van 1 keeps its current D → N183
+   segment and takes a detour. Its route goes from revision 1 to 2.
+   The reverse direction stays open.
+3. Click **Play**. Try a breakdown, return to service, travel time change,
+   new order, cancellation or road reopening. A second tab shares the same run.
+4. **Reset** retains the selected network. **Switch to synthetic demo** starts
+   a fresh session for all tabs. A server restart restores the synthetic demo.
+
+The import covers a small area around Pari Chowk and Knowledge Park II.
+Road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
+ODbL 1.0. See [offline import and model assumptions](tools/osm/README.md).
+The checked-in graph requires no Python, map tiles or routing service at runtime.
+
+### Try a disruption on the synthetic network
 
 1. Click **Start**. The three active vans leave D. Van 4 is in reserve.
 2. Close **A → B** at t=0. Van 1 finishes D → A, changes its stop order to
@@ -36,7 +55,7 @@ Build again after changing the web sources. Run `npm test` after building.
 
 ### HTTP contract
 
-The server entry point selects `SimulationService.live()` and enables
+The server entry point selects `SimulationService.dashboard()` and enables
 `liveUpdates`. The default server factory still offers the original HTTP-only
 demo. The following paths are relative to `/api/simulation`.
 
@@ -49,7 +68,10 @@ demo. The following paths are relative to `/api/simulation`.
 - `GET /events?sinceSeq=0` reads operator commands, system events and decisions.
   Use the returned `nextSeq` for the next request. Reset restarts the cursor at 0.
 - `POST /start` starts paused at minute zero. `POST /advance` with `{"delta":1}`
-  steps while paused. `POST /reset` replaces the run and stops playback.
+  steps while paused. `POST /reset` with `{}` replaces the run and stops
+  playback. The product demo also accepts `{"network":"greater-noida"}`
+  or `{"network":"synthetic"}` on reset. Other network IDs return 400
+  without replacing the run. The scenario identifies the selected network.
   `POST /close` ends an idle run when `dispatch.canClose` is true.
   It can leave unresolved orders, which remain visible.
 - `POST /events` applies a JSON command at the current simulated minute. An
