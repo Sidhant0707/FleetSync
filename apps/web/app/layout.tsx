@@ -2,6 +2,7 @@ import "@fontsource-variable/inter/wght.css";
 import "@fontsource-variable/dm-sans/wght.css";
 import "maplibre-gl/dist/maplibre-gl.css";
 import "./dispatch.css";
+import "./reports.css";
 import type { ReactNode } from "react";
 
 export const metadata = {

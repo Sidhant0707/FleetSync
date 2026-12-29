@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import type { ReportResponse, BenchmarkSummary } from "../../../../packages/benchmark.js";
 import { once } from "node:events";
 import { randomBytes, scryptSync } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -29,6 +31,12 @@ it.skipIf(!database)(
         "utf8",
       );
       await db.query(migration.replace('CREATE SCHEMA IF NOT EXISTS "public";', ""));
+      await db.query(
+        await readFile(
+          new URL("../../prisma/migrations/202612290001_benchmarks/migration.sql", import.meta.url),
+          "utf8",
+        ),
+      );
       const probe = createServer().listen(0, "127.0.0.1");
       await once(probe, "listening");
       const { port } = probe.address() as AddressInfo;
@@ -89,11 +97,14 @@ it.skipIf(!database)(
           reconnection: false,
         });
       let previous = workspace.current;
+      let benchmarkId = "";
       server.listen(port, "127.0.0.1");
       await once(server, "listening");
       try {
         for (const path of ["/", "/index.html"]) expect((await request(path)).status).toBe(303);
         expect((await request("/api/simulations")).status).toBe(401);
+        expect((await request("/api/benchmarks/latest/report")).status).toBe(401);
+        expect((await request("/api/benchmarks", { tier: "A" })).status).toBe(401);
         const denied = socket();
         await new Promise<void>((resolve) => denied.once("connect_error", () => resolve()));
         denied.close();
@@ -104,6 +115,11 @@ it.skipIf(!database)(
         expect((await request("/api/simulations", {}, { origin: "https://example.test" })).status).toBe(
           403,
         );
+        expect(
+          (await request("/api/benchmarks", { tier: "A" }, { origin: "https://example.test" })).status,
+        ).toBe(403);
+        expect((await request("/api/benchmarks", { tier: "Z" })).status).toBe(400);
+        expect((await request("/api/benchmarks/latest/report")).status).toBe(200);
         const viewer = socket();
         try {
           await new Promise<void>((resolve, reject) => {
@@ -155,6 +171,26 @@ it.skipIf(!database)(
           }
           expect((await post("simulations/" + previous.savedRun!.id + "/open")).status).toBe(200);
           expect(workspace.current.state).toEqual(previous.state);
+          // The worker runs on synthetic fixtures while the same dispatcher
+          // is reviewing a Greater Noida detour. Neither ID nor clock may change.
+          const active = workspace.current;
+          const initial = await request("/api/benchmarks", { tier: "A", seedCount: 1 });
+          expect(initial.status).toBe(202);
+          const started = (await initial.json()) as BenchmarkSummary;
+          benchmarkId = started.id;
+          expect(started.total).toBe(80);
+          expect((await request("/api/benchmarks", { tier: "A" })).status).toBe(409);
+          const link = "/api/benchmarks/" + benchmarkId + "/report";
+          expect((await request("/api/simulation/state")).status).toBe(200);
+          let result = (await (await request(link)).json()) as ReportResponse;
+          for (let i = 0; result.job?.status === "running" && i < 350; i++) {
+            await sleep(120);
+            result = (await (await request(link)).json()) as ReportResponse;
+          }
+          expect(result.job?.status).toBe("completed");
+          expect(result.report?.groups.all).toHaveLength(4);
+          expect(result.report?.csv.trim().split("\n")).toHaveLength(81);
+          expect(workspace.current).toBe(active);
           const savedCookie = cookie();
           const ended = new Promise<void>((resolve) => viewer.once("disconnect", () => resolve()));
           await request(
@@ -162,6 +198,7 @@ it.skipIf(!database)(
             new URLSearchParams({ csrfToken: await csrf(), callbackUrl: origin + "/login" }),
           );
           await ended;
+          expect((await request(link, undefined, { cookie: savedCookie })).status).toBe(401);
           expect((await request("/api/simulations", undefined, { cookie: savedCookie })).status).toBe(401);
         } finally {
           viewer.close();
@@ -170,8 +207,19 @@ it.skipIf(!database)(
         server.close();
         await workspace.shutdown();
       }
-      const restored = await Workspace.start(new PostgresRuns(connection));
+      // Simulate unclean termination immediately after a durable reservation.
+      await db.query(`INSERT INTO "BenchmarkJob" (id,slot,status,tier,"seedCount",advanced,total)
+      VALUES ('22222222-2222-2222-2222-222222222222',1,'running','A',1,false,80)`);
+      const secondRepo = new PostgresRuns(connection);
+      const restored = await Workspace.start(secondRepo);
       try {
+        await secondRepo.benchmarks.recover();
+        expect(await secondRepo.benchmarks.get("latest")).toMatchObject({
+          body: { job: { status: "interrupted" }, report: null },
+        });
+        expect(await secondRepo.benchmarks.get(benchmarkId)).toMatchObject({
+          body: { job: { status: "completed" }, report: { version: 1 } },
+        });
         expect(restored.current.state).toEqual(previous.state);
         expect(restored.current.events).toEqual(previous.events);
         expect(restored.current.impact).toEqual(previous.impact);
