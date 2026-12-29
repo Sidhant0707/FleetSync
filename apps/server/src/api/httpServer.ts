@@ -4,6 +4,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachLiveUpdates, type LiveController } from "./liveUpdates.js";
 import express, { type ErrorRequestHandler } from "express";
+import type { BenchmarkJobs } from "../reporting/jobs.js";
 import type { Workspace } from "../persistence/workspace.js";
 import type { DispatcherAccess } from "../auth/dispatcher.js";
 import { SimulationService } from "./simulationService.js";
@@ -14,7 +15,7 @@ export interface FleetSyncServerOptions {
   readonly webRoot?: string;
   readonly liveUpdates?: boolean;
   readonly dispatchUI?: boolean;
-  readonly saved?: { workspace: Workspace; access: DispatcherAccess };
+  readonly saved?: { workspace: Workspace; access: DispatcherAccess; benchmarks: BenchmarkJobs };
 }
 
 const DEFAULT_WEB_ROOT = resolve(fileURLToPath(new URL("../../../web", import.meta.url)));
@@ -41,6 +42,19 @@ export function createFleetSyncServer(options: FleetSyncServerOptions = {}): Ser
   const playback =
     options.liveUpdates || options.saved ? attachLiveUpdates(server, service, options.saved) : undefined;
   app.use("/api", express.json({ limit: "64kb", strict: false }));
+  // Reporting is only available inside the authenticated dispatcher. Its
+  // synthetic fixtures never take the simulation's write queue or live ID.
+  const jobs = options.saved?.benchmarks;
+  if (jobs) {
+    app.post("/api/benchmarks", async (req, res) => {
+      const result = await jobs.start(req.body);
+      sendJson(res, result.status, result.body);
+    });
+    app.get("/api/benchmarks/:id/report", async (req, res) => {
+      const result = await jobs.get(req.params.id);
+      sendJson(res, result.status, result.body);
+    });
+  }
   app.use(async (request, response) => {
     await handle(service, webRoot, request, response, playback, options.dispatchUI, request.body);
   });

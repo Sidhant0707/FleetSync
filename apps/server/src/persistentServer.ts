@@ -8,11 +8,12 @@ export async function createPersistentServer(databaseUrl: string, settings: Sett
   const access = new DispatcherAccess(settings);
   const repo = new PostgresRuns(databaseUrl);
   try {
+    await repo.benchmarks.recover();
     const workspace = await Workspace.start(repo);
     const server = createFleetSyncServer({
       service: SimulationService.dashboard(),
       dispatchUI: true,
-      saved: { workspace, access },
+      saved: { workspace, access, benchmarks: repo.benchmarks },
     });
     return { server, workspace };
   } catch (e) {

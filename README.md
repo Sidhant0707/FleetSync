@@ -72,6 +72,56 @@ npm test --workspace=apps/server -- --maxWorkers=1 --testTimeout=120000
 npm test --workspace=apps/web
 ```
 
+### Benchmark reports (M18)
+
+For an existing M17 workspace, stop the app, keep the server `.env` and
+PostgreSQL volume, and start the database. From the repository root run
+
+```bash
+npm ci
+npm run db:deploy --workspace=apps/server
+npm run typecheck
+npm run build
+npm run start --workspace=apps/server
+```
+
+Sign in, open **Reports**, select **Tier A** and **1 seed**, then choose
+**Run benchmark**. This runs 20 controlled synthetic scenarios with four
+strategies. Each strategy sees the same instances and events. To compare
+the current product, choose **All 8 strategies**. Switch between Quality,
+Latency and Repairs, filter by scenario or export the full per-run CSV.
+Select a saved report to reopen it. Refresh loads the newest job.
+
+- The original four are naive, static only, cold replan and FleetSync
+  original (`fleetsync`). The other four add reassignment, reserve
+  dispatch, multiple trips and FleetSync current (`fleetsync_timed`).
+  Only the last uses the current product policies.
+- Delivery is the total delivered divided by all non-cancelled orders.
+  Travel and lateness are fleet totals averaged across runs. Weighted
+  cost is secondary. The repair share uses the CLI's per-run count of
+  affecting events less fallbacks, bounded below by zero, divided after
+  pooling by the number of affecting events.
+- Median and p95 use individual event timings measured by the worker.
+  These vary with the machine and load. The CSV retains the CLI's per-run
+  mean and maximum. It cannot reconstruct the pooled percentiles. N/A
+  indicates an inapplicable measure or a missing denominator or sample.
+
+Reports require the authenticated workspace. Send a same-origin JSON
+`POST /api/benchmarks` with `{"tier":"A","seedCount":5,"advanced":false}`.
+Tier A, B or C is required. Seed count defaults to 5 and accepts 1–20.
+The seeds start at 1. The optional advanced flag enables all eight strategies.
+A successful request returns 202 with a job ID. A competing request returns
+409. Use `GET /api/benchmarks/:id/report` for job progress, history and
+completed results. Use `latest` for the newest job or an empty history.
+
+One separate worker runs at a time with a one-hour limit. Its inputs are
+independent of the dispatch workspace. It leaves the existing benchmark
+CLI and its files untouched. PostgreSQL stores the configuration, status
+and complete output separately from saved simulations. A failed worker
+leaves a failed job. After a server restart an unfinished job is marked
+interrupted. Start a new benchmark to retry either case. Only completed
+jobs have a report.
+
 ### In-memory demo
 
 With no server `.env` and no dispatcher or database settings, the following

@@ -8,12 +8,23 @@ import { EventPanel } from "./EventPanel";
 import { Activity, Fleet, Impact, Order, Orders, Vehicle } from "./Panels";
 import { SavedRuns, Logout } from "./SavedRuns";
 import DispatchMap from "./DispatchMap";
+import dynamic from "next/dynamic";
+
+const Reports = dynamic(() => import("./Reports"), {
+  ssr: false,
+  loading: () => <main className="loading">Loading reports…</main>,
+});
 
 type Panel = "fleet" | "van" | "order" | "orders" | "event" | "activity" | "result" | "settings" | "runs";
 
 export default function Page() {
   const data = useDispatch();
   useEffect(connect, []);
+  const [reporting, setReporting] = useState(false);
+  const reports = useMemo(
+    () => (reporting ? <Reports back={() => setReporting(false)} /> : null),
+    [reporting],
+  );
   const m = useMemo(
     () => (data.scenario && data.frame?.state.dispatch ? model(data.scenario, data.frame) : null),
     [data.scenario, data.frame],
@@ -27,11 +38,15 @@ export default function Page() {
     );
   return (
     <MotionConfig reducedMotion="user">
-      <Dashboard key={m.frame.run_id} m={m} />
+      {reports && m.frame.savedRun ? (
+        reports
+      ) : (
+        <Dashboard key={m.frame.run_id} m={m} openReports={() => setReporting(true)} />
+      )}
     </MotionConfig>
   );
 }
-function Dashboard({ m }: { m: Model }) {
+function Dashboard({ m, openReports }: { m: Model; openReports: () => void }) {
   const data = useDispatch();
   const [panel, setPanel] = useState<Panel>("fleet");
   const [van, setVan] = useState<string>();
@@ -178,6 +193,7 @@ function Dashboard({ m }: { m: Model }) {
               </button>
             );
           })}
+          {frame.savedRun && <button onClick={openReports}>Reports</button>}
         </nav>
         <div className="toolbar">
           <button

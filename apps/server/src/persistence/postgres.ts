@@ -1,3 +1,5 @@
+import { BenchmarkJobs } from "../reporting/jobs.js";
+import { PostgresJobs } from "../reporting/store.js";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient, type Prisma } from "../generated/prisma/client.js";
 import { metrics } from "../api/playback.js";
@@ -15,6 +17,7 @@ const columns = {
 
 export class PostgresRuns implements Repository {
   private readonly client: PrismaClient;
+  readonly benchmarks: BenchmarkJobs;
   constructor(url: string) {
     this.client = new PrismaClient({
       adapter: new PrismaPg(
@@ -22,8 +25,10 @@ export class PostgresRuns implements Repository {
         { schema: new URL(url).searchParams.get("schema") ?? "public" },
       ),
     });
+    this.benchmarks = new BenchmarkJobs(new PostgresJobs(this.client, url));
   }
   async disconnect() {
+    await this.benchmarks.close();
     await this.client.$disconnect();
   }
   async startup() {

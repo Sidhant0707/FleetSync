@@ -154,3 +154,19 @@ model MetricSnapshot {
 
   @@id([runId, commandCount])
 }
+
+// Independent of the dispatch workspace. Only the running row holds slot 1.
+model BenchmarkJob {
+  id           String    @id @db.Uuid
+  slot         Int?      @unique
+  status       String
+  tier         String
+  seedCount    Int
+  advanced     Boolean
+  total        Int
+  createdAt    DateTime  @default(now())
+  finishedAt   DateTime?
+  report       Json?
+
+  @@index([createdAt])
+}
